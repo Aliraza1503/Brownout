@@ -37,12 +37,12 @@ bool within_rel_tol(double actual, double expected, double rel_tol, double abs_t
 }
 
 void test_memory_footprint() {
-    CHECK(chaospulse::Histogram::memory_footprint_bytes() < 256ULL * 1024ULL);
-    std::cout << "  histogram sizeof = " << chaospulse::Histogram::memory_footprint_bytes() << " bytes\n";
+    CHECK(brownout::Histogram::memory_footprint_bytes() < 256ULL * 1024ULL);
+    std::cout << "  histogram sizeof = " << brownout::Histogram::memory_footprint_bytes() << " bytes\n";
 }
 
 void test_empty_and_reset() {
-    chaospulse::Histogram h;
+    brownout::Histogram h;
     CHECK(h.empty());
     CHECK(h.total_count() == 0);
     CHECK(h.min_us() == 0);
@@ -62,14 +62,14 @@ void test_empty_and_reset() {
 void test_bucket_bijection() {
     const std::vector<uint64_t> probes{
         1, 2, 63, 64, 127, 128, 129, 255, 256, 511, 1024, 10'000,
-        1'000'000, 15'000'000, chaospulse::Histogram::kMaxUs
+        1'000'000, 15'000'000, brownout::Histogram::kMaxUs
     };
     for (uint64_t v : probes) {
-        const std::size_t idx = chaospulse::Histogram::bucket_index(v);
-        CHECK(idx < chaospulse::Histogram::kNumBuckets);
+        const std::size_t idx = brownout::Histogram::bucket_index(v);
+        CHECK(idx < brownout::Histogram::kNumBuckets);
         uint64_t lo = 0;
         uint64_t hi = 0;
-        chaospulse::Histogram::bucket_bounds(idx, lo, hi);
+        brownout::Histogram::bucket_bounds(idx, lo, hi);
         CHECK(v >= lo && v < hi);
     }
 }
@@ -81,7 +81,7 @@ void test_skewed_lognormal_accuracy() {
     constexpr std::size_t N = 50'000;
     std::vector<uint64_t> samples;
     samples.reserve(N);
-    chaospulse::Histogram h;
+    brownout::Histogram h;
 
     long double exact_sum = 0.0L;
     for (std::size_t i = 0; i < N; ++i) {
@@ -107,7 +107,7 @@ void test_skewed_lognormal_accuracy() {
 }
 
 void test_bimodal_distribution() {
-    chaospulse::Histogram h;
+    brownout::Histogram h;
     std::vector<uint64_t> samples;
     samples.reserve(20'000);
 
@@ -130,9 +130,9 @@ void test_bimodal_distribution() {
 }
 
 void test_merge_matches_single() {
-    chaospulse::Histogram h1;
-    chaospulse::Histogram h2;
-    chaospulse::Histogram single;
+    brownout::Histogram h1;
+    brownout::Histogram h2;
+    brownout::Histogram single;
 
     for (uint64_t i = 1; i <= 5000; ++i) {
         const uint64_t v = i * 100ULL;
@@ -157,7 +157,7 @@ void test_merge_matches_single() {
 }
 
 void test_underflow_and_overflow() {
-    chaospulse::Histogram h;
+    brownout::Histogram h;
     h.record_us(0);
     h.record_us(5'000);
     h.record_us(80'000'000); // > 60s max

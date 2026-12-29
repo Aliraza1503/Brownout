@@ -21,7 +21,7 @@
   #include <sys/types.h>
 #endif
 
-namespace chaospulse {
+namespace brownout {
 
 namespace {
 
@@ -143,13 +143,13 @@ struct WsaInit {
 
 SafetyPolicy SafetyPolicy::from_env() {
     SafetyPolicy policy;
-    if (const char* allow_pub = std::getenv("CHAOSPULSE_ALLOW_PUBLIC")) {
+    if (const char* allow_pub = std::getenv("BROWNOUT_ALLOW_PUBLIC")) {
         const std::string v = to_lower_copy(allow_pub);
         if (v == "true" || v == "1" || v == "yes") {
             policy.allow_public = true;
         }
     }
-    if (const char* extra_hosts = std::getenv("CHAOSPULSE_ALLOWED_HOSTS")) {
+    if (const char* extra_hosts = std::getenv("BROWNOUT_ALLOWED_HOSTS")) {
         std::stringstream ss(extra_hosts);
         std::string token;
         while (std::getline(ss, token, ',')) {
@@ -475,7 +475,7 @@ ValidationResult SafetyGuard::validate_target_url(const std::string& raw_url,
         if (!policy.allow_public && !is_allowed_ip(ip)) {
             res.error_code = "SSRF_BLOCKED_PUBLIC_IP";
             res.error_message = "Target host '" + host + "' resolved to disallowed IP " + ip +
-                                ". Set CHAOSPULSE_ALLOW_PUBLIC=true to override.";
+                                ". Set BROWNOUT_ALLOW_PUBLIC=true to override.";
             return res;
         }
     }
@@ -515,4 +515,4 @@ bool SafetyGuard::validate_limits(const ResourceLimits& limits,
     return true;
 }
 
-} // namespace chaospulse
+} // namespace brownout

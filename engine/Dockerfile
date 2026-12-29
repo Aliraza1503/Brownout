@@ -15,7 +15,7 @@ COPY include/ ./include/
 COPY src/ ./src/
 COPY tests/ ./tests/
 
-RUN cmake -B build -DCMAKE_BUILD_TYPE=Release -DCHAOSPULSE_BUILD_TESTS=ON \
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release -DBROWNOUT_BUILD_TESTS=ON \
     && cmake --build build --parallel \
     && ctest --test-dir build --output-on-failure
 
@@ -25,9 +25,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --shell /usr/sbin/nologin chaospulse
+    && useradd --system --create-home --shell /usr/sbin/nologin brownout
 
-COPY --from=builder /src/build/chaospulse-engine /usr/local/bin/chaospulse-engine
+COPY --from=builder /src/build/brownout-engine /usr/local/bin/brownout-engine
 
-USER chaospulse
-ENTRYPOINT ["/usr/local/bin/chaospulse-engine"]
+USER brownout
+ENTRYPOINT ["/usr/local/bin/brownout-engine"]

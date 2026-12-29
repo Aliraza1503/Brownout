@@ -23,18 +23,18 @@ bool near(double a, double b, double tol = 1e-6) {
 }
 
 void test_constant_profile() {
-    chaospulse::ScheduleConfig cfg;
-    cfg.profile = chaospulse::LoadProfile::Constant;
+    brownout::ScheduleConfig cfg;
+    cfg.profile = brownout::LoadProfile::Constant;
     cfg.duration_sec = 5.0;
     cfg.target_rps = 20.0;
 
-    chaospulse::PacingScheduler sched(cfg);
+    brownout::PacingScheduler sched(cfg);
     CHECK(sched.total_planned_requests() == 100);
     CHECK(near(sched.rps_at(2.5), 20.0));
 
     uint64_t count = 0;
     double prev_t = -1.0;
-    chaospulse::ScheduledRequest req;
+    brownout::ScheduledRequest req;
     while (sched.next(req)) {
         CHECK(req.sequence == count);
         CHECK(req.scheduled_offset_sec >= prev_t);
@@ -46,13 +46,13 @@ void test_constant_profile() {
 }
 
 void test_ramp_profile() {
-    chaospulse::ScheduleConfig cfg;
-    cfg.profile = chaospulse::LoadProfile::Ramp;
+    brownout::ScheduleConfig cfg;
+    cfg.profile = brownout::LoadProfile::Ramp;
     cfg.duration_sec = 10.0;
     cfg.start_rps = 10.0;
     cfg.end_rps = 50.0;
 
-    chaospulse::PacingScheduler sched(cfg);
+    brownout::PacingScheduler sched(cfg);
     // Integral = 0.5 * (10 + 50) * 10 = 300
     CHECK(sched.total_planned_requests() == 300);
     CHECK(near(sched.rps_at(0.0), 10.0));
@@ -68,7 +68,7 @@ void test_ramp_profile() {
     // Also test downward ramp
     cfg.start_rps = 50.0;
     cfg.end_rps = 10.0;
-    chaospulse::PacingScheduler down(cfg);
+    brownout::PacingScheduler down(cfg);
     CHECK(down.total_planned_requests() == 300);
     for (double rank : {1.0, 75.0, 150.0, 295.0}) {
         const double t = down.time_for_rank(rank);
@@ -77,15 +77,15 @@ void test_ramp_profile() {
 }
 
 void test_spike_profile() {
-    chaospulse::ScheduleConfig cfg;
-    cfg.profile = chaospulse::LoadProfile::Spike;
+    brownout::ScheduleConfig cfg;
+    cfg.profile = brownout::LoadProfile::Spike;
     cfg.duration_sec = 10.0;
     cfg.baseline_rps = 10.0;
     cfg.spike_rps = 100.0;
     cfg.spike_start_sec = 4.0;
     cfg.spike_duration_sec = 2.0;
 
-    chaospulse::PacingScheduler sched(cfg);
+    brownout::PacingScheduler sched(cfg);
     // Before: 4*10=40, During: 2*100=200, After: 4*10=40 -> total 280
     CHECK(sched.total_planned_requests() == 280);
     CHECK(near(sched.rps_at(1.0), 10.0));
@@ -94,7 +94,7 @@ void test_spike_profile() {
     CHECK(near(sched.rps_at(6.0), 10.0));
 
     uint64_t before = 0, during = 0, after = 0;
-    chaospulse::ScheduledRequest req;
+    brownout::ScheduledRequest req;
     while (sched.next(req)) {
         if (req.scheduled_offset_sec < 4.0) ++before;
         else if (req.scheduled_offset_sec < 6.0) ++during;
@@ -106,8 +106,8 @@ void test_spike_profile() {
 }
 
 void test_step_profile() {
-    chaospulse::ScheduleConfig cfg;
-    cfg.profile = chaospulse::LoadProfile::Step;
+    brownout::ScheduleConfig cfg;
+    cfg.profile = brownout::LoadProfile::Step;
     cfg.duration_sec = 6.0;
     cfg.steps = {
         {0.0, 10.0},
@@ -115,7 +115,7 @@ void test_step_profile() {
         {4.0, 50.0}
     };
 
-    chaospulse::PacingScheduler sched(cfg);
+    brownout::PacingScheduler sched(cfg);
     // 2*10 + 2*30 + 2*50 = 180
     CHECK(sched.total_planned_requests() == 180);
     CHECK(near(sched.rps_at(1.0), 10.0));
@@ -124,17 +124,17 @@ void test_step_profile() {
 }
 
 void test_deterministic_seeded_jitter() {
-    chaospulse::ScheduleConfig cfg;
-    cfg.profile = chaospulse::LoadProfile::Constant;
+    brownout::ScheduleConfig cfg;
+    cfg.profile = brownout::LoadProfile::Constant;
     cfg.duration_sec = 2.0;
     cfg.target_rps = 25.0;
     cfg.has_seed = true;
     cfg.seed = 987654321ULL;
     cfg.arrival_jitter_ratio = 0.25;
 
-    chaospulse::PacingScheduler s1(cfg);
-    chaospulse::PacingScheduler s2(cfg);
-    chaospulse::ScheduledRequest r1, r2;
+    brownout::PacingScheduler s1(cfg);
+    brownout::PacingScheduler s2(cfg);
+    brownout::ScheduledRequest r1, r2;
     while (s1.next(r1)) {
         CHECK(s2.next(r2));
         CHECK(r1.sequence == r2.sequence);
@@ -144,7 +144,7 @@ void test_deterministic_seeded_jitter() {
 }
 
 void test_inflight_limiter_and_queue_lag() {
-    chaospulse::InFlightLimiter limiter(2);
+    brownout::InFlightLimiter limiter(2);
     CHECK(limiter.try_acquire());
     CHECK(limiter.try_acquire());
     CHECK(!limiter.try_acquire()); // saturated
@@ -158,8 +158,8 @@ void test_inflight_limiter_and_queue_lag() {
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto t1 = t0 + std::chrono::microseconds(12500);
-    CHECK(chaospulse::PacingScheduler::queue_lag_us(t0, t1) == 12500ULL);
-    CHECK(chaospulse::PacingScheduler::queue_lag_us(t1, t0) == 0ULL);
+    CHECK(brownout::PacingScheduler::queue_lag_us(t0, t1) == 12500ULL);
+    CHECK(brownout::PacingScheduler::queue_lag_us(t1, t0) == 0ULL);
 }
 
 } // namespace

@@ -5,7 +5,7 @@
 #include <cmath>
 #include <limits>
 
-namespace chaospulse {
+namespace brownout {
 
 Histogram::Histogram() noexcept {
     reset();
@@ -184,4 +184,4 @@ double Histogram::percentile_us(double q) const noexcept {
     return static_cast<double>(max_us_);
 }
 
-} // namespace chaospulse
+} // namespace brownout

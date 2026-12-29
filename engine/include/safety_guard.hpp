@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace chaospulse {
+namespace brownout {
 
 struct ResourceLimits {
     static constexpr std::size_t kMaxConcurrency = 200;
@@ -55,8 +55,8 @@ struct SafetyPolicy {
     ResolverFn resolver{};
 
     // Build default policy from environment variables:
-    //   CHAOSPULSE_ALLOW_PUBLIC=true
-    //   CHAOSPULSE_ALLOWED_HOSTS=svc1,svc2
+    //   BROWNOUT_ALLOW_PUBLIC=true
+    //   BROWNOUT_ALLOWED_HOSTS=svc1,svc2
     static SafetyPolicy from_env();
 };
 
@@ -83,4 +83,4 @@ public:
                                std::string& err_msg);
 };
 
-} // namespace chaospulse
+} // namespace brownout

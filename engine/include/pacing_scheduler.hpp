@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace chaospulse {
+namespace brownout {
 
 enum class LoadProfile {
     Constant,
@@ -126,4 +126,4 @@ private:
     std::mt19937_64 rng_;
 };
 
-} // namespace chaospulse
+} // namespace brownout

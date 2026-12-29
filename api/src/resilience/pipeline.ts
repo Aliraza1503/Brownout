@@ -154,7 +154,7 @@ export class ResiliencePipeline {
     }
 
     const payload = out.value!;
-    const faultHeader = payload.headers['x-chaospulse-fault'];
+    const faultHeader = payload.headers['x-brownout-fault'];
     if (payload.statusCode >= 500 || faultHeader) {
       this.circuitBreaker.recordFailure(
         gate.isProbe,
@@ -236,7 +236,7 @@ export class ResiliencePipeline {
             }
             return bg.payload;
           },
-          (p) => p.statusCode >= 200 && p.statusCode < 300 && !p.headers['x-chaospulse-fault']
+          (p) => p.statusCode >= 200 && p.statusCode < 300 && !p.headers['x-brownout-fault']
         );
       }
       return {
@@ -270,7 +270,7 @@ export class ResiliencePipeline {
         lastMeta = res;
         return res.payload;
       },
-      (p) => p.statusCode >= 200 && p.statusCode < 300 && !p.headers['x-chaospulse-fault']
+      (p) => p.statusCode >= 200 && p.statusCode < 300 && !p.headers['x-brownout-fault']
     );
 
     // If the circuit rejected this miss, check stale-on-open fallback once more.

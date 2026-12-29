@@ -61,12 +61,10 @@ export function loadConfig(): AppConfig {
     path.resolve(process.cwd(), 'data', 'brownout.db');
   const publicBaseUrl =
     process.env.BROWNOUT_SELF_URL ||
-    process.env.CHAOSPULSE_SELF_URL ||
     `http://127.0.0.1:${port}`;
   const engineBinaryPath =
     process.env.BROWNOUT_ENGINE_BIN ||
-    process.env.CHAOSPULSE_ENGINE_BIN ||
-    '/usr/local/bin/chaospulse-engine';
+    '/usr/local/bin/brownout-engine';
 
   const allowedTargets = parseAllowedTargets(process.env.ALLOWED_TARGETS);
 
@@ -74,11 +72,10 @@ export function loadConfig(): AppConfig {
     'flaky-orders-api',
     'uncached-catalog-api',
     'brownout-api',
-    'chaospulse-api',
     'api',
     'localhost'
   ]);
-  const extraHosts = process.env.BROWNOUT_ALLOWED_HOSTS || process.env.CHAOSPULSE_ALLOWED_HOSTS;
+  const extraHosts = process.env.BROWNOUT_ALLOWED_HOSTS;
   if (extraHosts) {
     for (const part of extraHosts.split(',')) {
       const trimmed = part.trim().toLowerCase();
@@ -96,23 +93,16 @@ export function loadConfig(): AppConfig {
     dbPath,
     publicBaseUrl,
     engineBinaryPath,
-    allowPublicTargets: parseBool(
-      process.env.BROWNOUT_ALLOW_PUBLIC ?? process.env.CHAOSPULSE_ALLOW_PUBLIC,
-      false
-    ),
+    allowPublicTargets: parseBool(process.env.BROWNOUT_ALLOW_PUBLIC, false),
     allowedTargets,
     allowedServiceNames,
-    allowNodeEngineFallback: parseBool(
-      process.env.BROWNOUT_ALLOW_NODE_ENGINE_FALLBACK ??
-        process.env.CHAOSPULSE_ALLOW_NODE_ENGINE_FALLBACK,
-      true
-    ),
+    allowNodeEngineFallback: parseBool(process.env.BROWNOUT_ALLOW_NODE_ENGINE_FALLBACK, true),
     logLevel,
     corsOrigin: process.env.CORS_ORIGIN || '*',
     imageDigests: {
-      engine: process.env.BROWNOUT_ENGINE_DIGEST || process.env.CHAOSPULSE_ENGINE_DIGEST || 'local-build',
-      api: process.env.BROWNOUT_API_DIGEST || process.env.CHAOSPULSE_API_DIGEST || 'local-build',
-      web: process.env.BROWNOUT_WEB_DIGEST || process.env.CHAOSPULSE_WEB_DIGEST || 'local-build'
+      engine: process.env.BROWNOUT_ENGINE_DIGEST || 'local-build',
+      api: process.env.BROWNOUT_API_DIGEST || 'local-build',
+      web: process.env.BROWNOUT_WEB_DIGEST || 'local-build'
     },
     limits: {
       maxConcurrency: 200,

@@ -120,7 +120,7 @@ describe('CacheLayer', () => {
     // Faulty 200 malformed-json must NOT be cached and counts as a breaker failure
     const bad = await pipeline.execute({ method: 'GET', path: '/orders' }, async () => ({
       statusCode: 200,
-      headers: { 'content-type': 'application/json', 'x-chaospulse-fault': 'malformed-json' },
+      headers: { 'content-type': 'application/json', 'x-brownout-fault': 'malformed-json' },
       body: Buffer.from('{"broken')
     }));
     assert.equal(bad.cacheStatus, 'MISS');
@@ -129,7 +129,7 @@ describe('CacheLayer', () => {
     // Second failure trips breaker OPEN
     const bad2 = await pipeline.execute({ method: 'GET', path: '/orders' }, async () => ({
       statusCode: 503,
-      headers: { 'x-chaospulse-fault': 'http-503' },
+      headers: { 'x-brownout-fault': 'http-503' },
       body: Buffer.from('{"error":"down"}')
     }));
     assert.equal(bad2.circuitState, 'OPEN');

@@ -15,7 +15,7 @@
 #include <mutex>
 #include <thread>
 
-namespace chaospulse {
+namespace brownout {
 
 void WindowTotals::merge_from(const WindowTotals& other) noexcept {
     sent += other.sent;
@@ -461,7 +461,7 @@ RunSummary LoadEngine::run(std::atomic<bool>& stop_requested,
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, worker_cfg_.connect_timeout_ms);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, worker_cfg_.request_timeout_ms);
             curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, "ChaosPulse-Engine/1.0");
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, "Brownout-Engine/1.0");
             curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_callback);
@@ -485,7 +485,7 @@ RunSummary LoadEngine::run(std::atomic<bool>& stop_requested,
             }
 
             if (!worker_cfg_.run_id.empty()) {
-                const std::string h = "X-ChaosPulse-Run-Id: " + worker_cfg_.run_id;
+                const std::string h = "X-Brownout-Run-Id: " + worker_cfg_.run_id;
                 header_list = curl_slist_append(header_list, h.c_str());
             }
             if (!worker_cfg_.body.empty() && !worker_cfg_.content_type.empty()) {
@@ -809,4 +809,4 @@ RunSummary LoadEngine::run(std::atomic<bool>& stop_requested,
     return summary;
 }
 
-} // namespace chaospulse
+} // namespace brownout

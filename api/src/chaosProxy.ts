@@ -748,9 +748,8 @@ export class ChaosProxyManager {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': String(body.length),
-          'X-ChaosPulse-Fault': `http-${status}`,
           'X-Brownout-Fault': `http-${status}`,
-          'X-ChaosPulse-Run-Id': runId
+          'X-Brownout-Run-Id': runId
         };
         if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
           headers['Retry-After'] = String(entry.chaos.retryAfterSec);
@@ -775,9 +774,8 @@ export class ChaosProxyManager {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': String(corrupt.length),
-          'X-ChaosPulse-Fault': 'malformed-json',
           'X-Brownout-Fault': 'malformed-json',
-          'X-ChaosPulse-Run-Id': runId
+          'X-Brownout-Run-Id': runId
         });
         res.end(corrupt);
         return;
@@ -807,7 +805,7 @@ export class ChaosProxyManager {
       if (v === undefined) continue;
       forwardHeaders[lower] = Array.isArray(v) ? v.join(', ') : v;
     }
-    forwardHeaders['x-chaospulse-run-id'] = runId;
+    forwardHeaders['x-brownout-run-id'] = runId;
 
     try {
       const pipelineResp = await entry.pipeline.execute(
@@ -872,7 +870,6 @@ export class ChaosProxyManager {
               );
               const headers: Record<string, string> = {
                 'content-type': 'application/json; charset=utf-8',
-                'x-chaospulse-fault': `http-${status}`,
                 'x-brownout-fault': `http-${status}`
               };
               if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
@@ -896,7 +893,6 @@ export class ChaosProxyManager {
                 statusCode: 200,
                 headers: {
                   'content-type': 'application/json; charset=utf-8',
-                  'x-chaospulse-fault': 'malformed-json',
                   'x-brownout-fault': 'malformed-json'
                 },
                 body: corrupt
@@ -955,10 +951,10 @@ export class ChaosProxyManager {
       const outHeaders: Record<string, string> = {
         ...pipelineResp.payload.headers,
         'content-length': String(outBody.length),
-        'x-chaospulse-cache': pipelineResp.cacheStatus,
-        'x-chaospulse-circuit': pipelineResp.circuitState,
-        'x-chaospulse-attempts': String(pipelineResp.attempts),
-        'x-chaospulse-run-id': runId
+        'x-brownout-cache': pipelineResp.cacheStatus,
+        'x-brownout-circuit': pipelineResp.circuitState,
+        'x-brownout-attempts': String(pipelineResp.attempts),
+        'x-brownout-run-id': runId
       };
       res.writeHead(pipelineResp.payload.statusCode, outHeaders);
       res.end(outBody);

@@ -321,10 +321,10 @@ std::string fmt_num(double v, int prec = 2) {
 }
 
 void print_usage() {
-    std::cerr << "Usage: chaospulse-engine [--config <path|->]\n"
-              << "   or: chaospulse-engine --url <http://...> [options]\n"
+    std::cerr << "Usage: brownout-engine [--config <path|->]\n"
+              << "   or: brownout-engine --url <http://...> [options]\n"
               << "Options:\n"
-              << "  --run-id <id>             Run identifier sent in X-ChaosPulse-Run-Id\n"
+              << "  --run-id <id>             Run identifier sent in X-Brownout-Run-Id\n"
               << "  --method <GET|POST|...>   HTTP method (default GET)\n"
               << "  --body <json>             Request payload body\n"
               << "  --profile <constant|ramp|spike|step>\n"
@@ -347,9 +347,9 @@ void print_usage() {
 }
 
 bool apply_json_config(const JsonValue& root,
-                       chaospulse::WorkerConfig& wcfg,
-                       chaospulse::ScheduleConfig& scfg,
-                       chaospulse::ResourceLimits& limits,
+                       brownout::WorkerConfig& wcfg,
+                       brownout::ScheduleConfig& scfg,
+                       brownout::ResourceLimits& limits,
                        std::string& err) {
     if (!root.is_object()) {
         err = "root config must be a JSON object";
@@ -421,7 +421,7 @@ bool apply_json_config(const JsonValue& root,
     }
 
     if (const auto* v = root.get("profile")) {
-        if (!chaospulse::PacingScheduler::parse_profile(v->as_string(), scfg.profile)) {
+        if (!brownout::PacingScheduler::parse_profile(v->as_string(), scfg.profile)) {
             err = "unknown load profile: " + v->as_string();
             return false;
         }
@@ -455,7 +455,7 @@ bool apply_json_config(const JsonValue& root,
             scfg.steps.clear();
             for (const auto& item : std::get<JsonValue::Array>(v->data)) {
                 if (!item.is_object()) continue;
-                chaospulse::StepStage st;
+                brownout::StepStage st;
                 if (const auto* at = item.get("atSec")) st.at_sec = at->as_double(0.0);
                 if (const auto* rps = item.get("rps")) st.rps = rps->as_double(0.0);
                 scfg.steps.push_back(st);
@@ -466,16 +466,16 @@ bool apply_json_config(const JsonValue& root,
     // Peak RPS across profile must satisfy global resource ceiling.
     double peak_rps = scfg.target_rps;
     switch (scfg.profile) {
-        case chaospulse::LoadProfile::Constant:
+        case brownout::LoadProfile::Constant:
             peak_rps = scfg.target_rps;
             break;
-        case chaospulse::LoadProfile::Ramp:
+        case brownout::LoadProfile::Ramp:
             peak_rps = std::max(scfg.start_rps, scfg.end_rps);
             break;
-        case chaospulse::LoadProfile::Spike:
+        case brownout::LoadProfile::Spike:
             peak_rps = std::max(scfg.baseline_rps, scfg.spike_rps);
             break;
-        case chaospulse::LoadProfile::Step:
+        case brownout::LoadProfile::Step:
             peak_rps = scfg.target_rps;
             for (const auto& st : scfg.steps) {
                 peak_rps = std::max(peak_rps, st.rps);
@@ -499,9 +499,9 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 #endif
 
-    chaospulse::WorkerConfig wcfg;
-    chaospulse::ScheduleConfig scfg;
-    chaospulse::ResourceLimits limits;
+    brownout::WorkerConfig wcfg;
+    brownout::ScheduleConfig scfg;
+    brownout::ResourceLimits limits;
     std::string config_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -540,7 +540,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--profile") {
             const char* v = need_value("--profile");
             if (!v) return 2;
-            if (!chaospulse::PacingScheduler::parse_profile(v, scfg.profile)) {
+            if (!brownout::PacingScheduler::parse_profile(v, scfg.profile)) {
                 emit_error_and_summary(wcfg.run_id, "INVALID_PROFILE",
                                        std::string("Unknown profile: ") + v);
                 return 2;
@@ -650,9 +650,9 @@ int main(int argc, char** argv) {
         }
     } else {
         double peak_rps = scfg.target_rps;
-        if (scfg.profile == chaospulse::LoadProfile::Ramp) {
+        if (scfg.profile == brownout::LoadProfile::Ramp) {
             peak_rps = std::max(scfg.start_rps, scfg.end_rps);
-        } else if (scfg.profile == chaospulse::LoadProfile::Spike) {
+        } else if (scfg.profile == brownout::LoadProfile::Spike) {
             peak_rps = std::max(scfg.baseline_rps, scfg.spike_rps);
         }
         limits.concurrency = wcfg.concurrency;
@@ -665,15 +665,15 @@ int main(int argc, char** argv) {
     // 1. Validate hard resource ceilings.
     std::string limit_code;
     std::string limit_msg;
-    if (!chaospulse::SafetyGuard::validate_limits(limits, limit_code, limit_msg)) {
+    if (!brownout::SafetyGuard::validate_limits(limits, limit_code, limit_msg)) {
         emit_error_and_summary(wcfg.run_id, limit_code, limit_msg);
         return 3;
     }
 
     // 2. Enforce SSRF & blast-radius guardrail strictly before spawning workers.
-    const chaospulse::SafetyPolicy policy = chaospulse::SafetyPolicy::from_env();
-    const chaospulse::ValidationResult vres =
-        chaospulse::SafetyGuard::validate_target_url(wcfg.target_url, policy);
+    const brownout::SafetyPolicy policy = brownout::SafetyPolicy::from_env();
+    const brownout::ValidationResult vres =
+        brownout::SafetyGuard::validate_target_url(wcfg.target_url, policy);
     if (!vres.ok) {
         emit_error_and_summary(wcfg.run_id, vres.error_code, vres.error_message);
         return 4;
@@ -682,11 +682,11 @@ int main(int argc, char** argv) {
 
     // 3. Execute load engine and emit NDJSON 1 Hz telemetry ticks.
     std::atomic<bool> stop_requested{false};
-    chaospulse::LoadEngine engine(wcfg, scfg);
+    brownout::LoadEngine engine(wcfg, scfg);
 
-    const chaospulse::RunSummary summary = engine.run(
+    const brownout::RunSummary summary = engine.run(
         stop_requested, &g_sig_stop,
-        [&](uint64_t seq, int64_t ts_ms, double elapsed_sec, const chaospulse::WindowTotals& tick) {
+        [&](uint64_t seq, int64_t ts_ms, double elapsed_sec, const brownout::WindowTotals& tick) {
             const uint64_t elapsed_int = static_cast<uint64_t>(std::max<int64_t>(1, std::llround(elapsed_sec)));
             std::cout << "{\"type\":\"tick\""
                       << ",\"seq\":" << seq

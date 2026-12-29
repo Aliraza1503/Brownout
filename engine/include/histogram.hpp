@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace chaospulse {
+namespace brownout {
 
 /**
  * Bounded HDR-style streaming latency histogram in microseconds.
@@ -72,4 +72,4 @@ private:
     long double sum_comp_{0.0L}; // Kahan compensation term
 };
 
-} // namespace chaospulse
+} // namespace brownout

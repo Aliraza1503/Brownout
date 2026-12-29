@@ -1,4 +1,4 @@
-name: ChaosPulse CI
+name: Brownout CI
 
 on:
   push:
@@ -21,7 +21,7 @@ jobs:
       - name: Configure & build Release
         working-directory: engine
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCHAOSPULSE_BUILD_TESTS=ON
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBROWNOUT_BUILD_TESTS=ON
           cmake --build build --parallel
 
       - name: Run unit tests (ctest)

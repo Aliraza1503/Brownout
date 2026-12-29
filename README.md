@@ -1,5 +1,7 @@
 # Brownout
 
+**Repository:** https://github.com/Aliraza1503/brownout
+
 **A C++20 open-loop load generator and fault-injection proxy for deterministic A/B resilience drills and SLO burn-rate gating.**
 
 Combines a C++20 coordinated-omission-aware load engine, an SSRF-protected fault-injection proxy with a production-grade resilience middleware suite, SQLite WAL persistence (with safe migration from legacy `chaospulse.db` → `brownout.db`), an emergency kill switch, automated root-cause analytics, and a real-time React observability UI.
@@ -10,7 +12,7 @@ Combines a C++20 coordinated-omission-aware load engine, an SSRF-protected fault
 
 ```text
 ┌────────────────────┐      WebSocket / REST      ┌──────────────────────────┐
-│  React War Room    │ ◄────────────────────────► │  ChaosPulse API (:3001)  │
+│  React War Room    │ ◄────────────────────────► │  Brownout API (:3001)    │
 │  /web (Vite/TS)    │                            │  Express + WS + SQLite   │
 └────────────────────┘                            └────────────┬─────────────┘
                                                                │
@@ -79,7 +81,7 @@ docker compose up --build
 - War Room UI: `http://localhost:8080`
 - Control Plane API / Health: `http://localhost:3001/api/health`
 
-*(Note: `api/Dockerfile` runs standalone; to embed the compiled C++20 `chaospulse-engine` binary inside the API container, copy it from the `engine` image or build `engine/` separately. When the binary is absent on local dev machines, the API transparently falls back to its real-HTTP Node.js open-loop runner and reports `engineMode: "node-fallback"`.)*
+*(Note: `api/Dockerfile` runs standalone; to embed the compiled C++20 `brownout-engine` binary inside the API container, copy it from the `engine` image or build `engine/` separately. When the binary is absent on local dev machines, the API transparently falls back to its real-HTTP Node.js open-loop runner and reports `engineMode: "node-fallback"`.)*
 
 ### Option B: Local Development (Windows / macOS / Linux)
 ```bash

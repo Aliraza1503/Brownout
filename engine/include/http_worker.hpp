@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace chaospulse {
+namespace brownout {
 
 enum class OutcomeKind {
     Ok2xx,
@@ -125,4 +125,4 @@ private:
     ScheduleConfig sched_cfg_;
 };
 
-} // namespace chaospulse
+} // namespace brownout

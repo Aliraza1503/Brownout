@@ -609,7 +609,6 @@ export class EngineRunner {
             headers: {
               'User-Agent': 'Brownout-Engine/1.0-node-fallback',
               'X-Brownout-Run-Id': params.runId,
-              'X-ChaosPulse-Run-Id': params.runId,
               ...(params.headers ?? {}),
               ...(reqBody ? { 'Content-Length': String(reqBody.length) } : {})
             }

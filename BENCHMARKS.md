@@ -1,4 +1,4 @@
-# ChaosPulse Benchmarks & Methodology
+# Brownout Benchmarks & Methodology
 
 This document records **only verified measurements** and reproducible commands so every number can be regenerated directly on your hardware without fabricated metrics.
 
@@ -27,7 +27,7 @@ This document records **only verified measurements** and reproducible commands s
   - `CacheLayer` (sorted query + `Vary` key normalization, O(1) LRU eviction, 20-way single-flight coalescing → 1 upstream call, SWR + stale-on-open bounds)
   - `Analytics` (sustained latency & error-rate saturation cliff, single-glitch rejection, post-spike MTTR & `unrecovered` flag, retry-storm warning `> 1.6x`, A/B delta calculations)
 
-### Live End-to-End Integration Smoke (`flaky-orders-api` + `chaospulse-api` + SQLite WAL)
+### Live End-to-End Integration Smoke (`flaky-orders-api` + `brownout-api` + SQLite WAL)
 - **SSRF Guard:** `POST /api/targets` with `http://169.254.169.254/latest/meta-data/` rejected with HTTP `400`.
 - **Sample Microservice Smoke:** `GET /orders?limit=3`, `POST /orders` duplicate `Idempotency-Key` replay (`X-Idempotency-Replay: true`), runtime malformed JSON injection (`200` + invalid JSON), `503` injection, N+1 delay calculation (`simulatedQueryMs: 17` for `baseMs=5, perItemMs=1, limit=12`), CPU spin loop verified.
 - **2-Second Hardened Load Run (`node-fallback` engine mode):**
@@ -40,7 +40,7 @@ This document records **only verified measurements** and reproducible commands s
 
 ## 3. Reproducible A/B Spike Benchmark Recipe
 
-To capture baseline vs. hardened benchmarks on your Docker/Linux host (with the compiled C++20 `chaospulse-engine`):
+To capture baseline vs. hardened benchmarks on your Docker/Linux host (with the compiled C++20 `brownout-engine`):
 
 ```bash
 # 1. Start full stack

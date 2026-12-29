@@ -5,7 +5,7 @@
 #include <cmath>
 #include <random>
 
-namespace chaospulse {
+namespace brownout {
 
 InFlightLimiter::InFlightLimiter(std::size_t max_in_flight) noexcept
     : max_in_flight_(std::max<std::size_t>(1, max_in_flight)) {}
@@ -320,4 +320,4 @@ uint64_t PacingScheduler::queue_lag_us(
     return delta.count() > 0 ? static_cast<uint64_t>(delta.count()) : 0ULL;
 }
 
-} // namespace chaospulse
+} // namespace brownout
