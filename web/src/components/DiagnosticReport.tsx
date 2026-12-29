@@ -139,7 +139,7 @@ export const DiagnosticReport: React.FC<Props> = ({ title, markdown, run, compar
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${comparisonId ?? runId ?? 'chaospulse-report'}.md`;
+    a.download = `${comparisonId ?? runId ?? 'brownout-report'}.md`;
     a.click();
     URL.revokeObjectURL(url);
   };

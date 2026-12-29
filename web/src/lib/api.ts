@@ -1,8 +1,12 @@
 import {
   AbComparisonRecord,
+  BqlExecuteResponse,
   ChaosConfig,
   CircuitEvent,
+  DiagnosticFinding,
   HealthResponse,
+  LedgerPageResponse,
+  LedgerVerificationResult,
   OverviewResponse,
   ResilienceConfig,
   RunAnalytics,
@@ -95,6 +99,7 @@ export const api = {
       telemetry: TelemetryPoint[];
       circuitEvents: CircuitEvent[];
       analytics: RunAnalytics;
+      diagnoses?: DiagnosticFinding[];
     }>(`/api/runs/${encodeURIComponent(id)}`),
 
   createRun: (payload: {
@@ -122,6 +127,14 @@ export const api = {
 
   stopRun: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+
+  abortAllFaults: () =>
+    requestJson<{
+      aborted: boolean;
+      clearedRules: number;
+      stoppedDrill: boolean;
+      timestamp: string;
+    }>('/api/faults/abort-all', { method: 'POST' }),
 
   deleteRun: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -170,7 +183,29 @@ export const api = {
       hardenedRun: RunRecord | null;
       baselineTelemetry: TelemetryPoint[];
       hardenedTelemetry: TelemetryPoint[];
+      baselineDiagnoses?: DiagnosticFinding[];
+      hardenedDiagnoses?: DiagnosticFinding[];
     }>(`/api/comparisons/${encodeURIComponent(id)}`),
+
+  executeBql: async (query: string, runId?: string): Promise<BqlExecuteResponse> => {
+    const res = await fetch(`${API_BASE}/api/bql/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, ...(runId ? { runId } : {}) })
+    });
+    return (await res.json()) as BqlExecuteResponse;
+  },
+
+  listLedger: (params?: { limit?: number; offset?: number; eventType?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+    if (params?.eventType) qs.set('eventType', params.eventType);
+    const tail = qs.toString();
+    return requestJson<LedgerPageResponse>(`/api/ledger${tail ? `?${tail}` : ''}`);
+  },
+
+  verifyLedger: () => requestJson<LedgerVerificationResult>('/api/ledger/verify'),
 
   exportUrl: (path: string) => `${API_BASE}${path}`
 };

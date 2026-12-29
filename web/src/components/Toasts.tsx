@@ -8,6 +8,13 @@ export interface ToastMessage {
   detail?: string;
 }
 
+const TONE_COLOR: Record<ToastMessage['tone'], string> = {
+  ok: '#42A379',
+  err: '#CF5555',
+  warn: '#D69036',
+  info: '#A6A49C'
+};
+
 export const ToastStack: React.FC<{
   toasts: ToastMessage[];
   onDismiss: (id: string) => void;
@@ -24,31 +31,40 @@ export const ToastStack: React.FC<{
               : t.tone === 'warn'
                 ? AlertTriangle
                 : Info;
-        const cls =
-          t.tone === 'ok'
-            ? 'text-emerald'
-            : t.tone === 'err'
-              ? 'text-red'
-              : t.tone === 'warn'
-                ? 'text-amber'
-                : 'text-cyan';
         return (
           <div key={t.id} className={`toast ${t.tone}`}>
-            <Icon size={15} className={cls} style={{ flexShrink: 0, marginTop: 1 }} />
+            <Icon
+              size={14}
+              color={TONE_COLOR[t.tone]}
+              style={{ flexShrink: 0, marginTop: 2 }}
+            />
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{t.title}</div>
+              <div style={{ fontWeight: 500, color: '#EFEEEA' }}>{t.title}</div>
               {t.detail && (
-                <div style={{ color: 'var(--text-secondary)', fontSize: 11, marginTop: 2 }}>
+                <div
+                  style={{
+                    color: '#A6A49C',
+                    fontSize: 11,
+                    marginTop: 2,
+                    fontFamily: "var(--font-mono)"
+                  }}
+                >
                   {t.detail}
                 </div>
               )}
             </div>
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
-              style={{ padding: 2 }}
               onClick={() => onDismiss(t.id)}
               aria-label="Dismiss notification"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#6F6D66',
+                cursor: 'pointer',
+                padding: 2,
+                lineHeight: 0
+              }}
             >
               <X size={12} />
             </button>

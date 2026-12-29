@@ -1,6 +1,7 @@
 import { config } from '../config';
 import { CircuitEventRecord, RunRecord, TelemetryPointRecord } from '../db';
 import { AbDeltaMetrics, RunAnalyticsResult } from './analytics';
+import { DiagnosticFinding } from './diagnostics';
 
 export interface DiagnosticReportJson {
   generatedAt: string;
@@ -40,6 +41,7 @@ export interface DiagnosticReportJson {
     };
   };
   abComparison?: AbDeltaMetrics;
+  diagnoses?: DiagnosticFinding[];
 }
 
 function fmtPct(ratio: number): string {
@@ -96,7 +98,8 @@ function buildConfigPatch(analytics: RunAnalyticsResult) {
 export function generateRunReport(
   run: RunRecord,
   analytics: RunAnalyticsResult,
-  circuitEvents: CircuitEventRecord[]
+  circuitEvents: CircuitEventRecord[],
+  diagnoses: DiagnosticFinding[] = []
 ): { json: DiagnosticReportJson; markdown: string } {
   const resCfg = run.resilienceConfig as {
     circuitBreaker?: { enabled?: boolean };
@@ -211,7 +214,7 @@ export function generateRunReport(
   const sched = run.scheduleConfig as { profile?: string; durationSec?: number; concurrency?: number };
   const json: DiagnosticReportJson = {
     generatedAt: new Date().toISOString(),
-    title: `ChaosPulse Diagnostic Report — ${run.label}`,
+    title: `Brownout Diagnostic Report — ${run.label}`,
     executiveVerdict: {
       status,
       headline,
@@ -228,7 +231,8 @@ export function generateRunReport(
       durationSec: Number(sched.durationSec ?? 0),
       engineMode: run.engineMode,
       imageDigests: config.imageDigests
-    }
+    },
+    diagnoses
   };
 
   return { json, markdown: renderReportMarkdown(json) };
@@ -249,7 +253,7 @@ export function generateAbComparisonReport(
 
   const json: DiagnosticReportJson = {
     generatedAt: new Date().toISOString(),
-    title: `ChaosPulse A/B Spike Comparison — ${comparisonId}`,
+    title: `Brownout A/B Spike Comparison — ${comparisonId}`,
     executiveVerdict: {
       status: improved ? 'IMPROVED' : 'DEGRADED',
       headline: improved

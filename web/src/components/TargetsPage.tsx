@@ -132,8 +132,8 @@ export const TargetsPage: React.FC<Props> = ({
               <span className="badge badge-ok">ENFORCED</span>
             </div>
             <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 3 }}>
-              Allows only <code className="mono">http/https</code> targeting loopback (<code className="mono">127.0.0.0/8</code>, <code className="mono">::1</code>), RFC1918 private networks, or allowlisted Docker service names.
-              Blocks <code className="mono">169.254.0.0/16</code> cloud metadata, embedded credentials, redirects, and public IPs unless <code className="mono">CHAOSPULSE_ALLOW_PUBLIC=true</code>.
+              Allows only <code className="mono">http/https</code> targets explicitly listed in <code className="mono">ALLOWED_TARGETS</code> (default: local ports <code className="mono">4001/4002</code>).
+              Blocks <code className="mono">169.254.169.254</code>, <code className="mono">metadata.google.internal</code>, embedded credentials, redirects, and unlisted targets with HTTP <code className="mono">403</code>.
             </div>
           </div>
           <div className="inline-flex wrap" style={{ gap: 6 }}>

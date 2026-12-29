@@ -13,14 +13,15 @@ RUN npm install --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src/ ./src/
 COPY tests/ ./tests/
-RUN npm run build && node --test dist/tests/*.test.js
+RUN npm test
 
 FROM node:20-bookworm-slim AS runtime
 
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3001
-ENV SQLITE_DB_PATH=/data/chaospulse.db
+ENV DB_PATH=/data/brownout.db
+ENV ALLOWED_TARGETS=flaky-orders-api:4001,uncached-catalog-api:4002,localhost:4001,localhost:4002,127.0.0.1:4001,127.0.0.1:4002
 
 COPY package.json package-lock.json* ./
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -39,6 +40,7 @@ RUN mkdir -p /data && chown -R node:node /data /app
 
 USER node
 EXPOSE 3001
+STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

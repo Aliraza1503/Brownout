@@ -1,6 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import {
+  GENESIS_HASH,
+  LedgerEntryRecord,
+  LedgerVerificationResult,
+  canonicalJson,
+  computeLedgerHash,
+  verifyLedgerChain
+} from './ledger';
+import { DiagnosticFinding } from './metrics/diagnostics';
 
 export interface TargetRecord {
   id: string;
@@ -26,6 +35,7 @@ export interface RunRecord {
   resilienceConfig: Record<string, unknown>;
   summary: Record<string, unknown> | null;
   report: Record<string, unknown> | null;
+  diagnoses: DiagnosticFinding[];
   exitReason: string | null;
   errorMessage: string | null;
   startedAt: string | null;
@@ -101,13 +111,51 @@ export interface AbComparisonRecord {
   createdAt: string;
 }
 
-export class ChaosPulseDb {
+export interface DbMigrationResult {
+  migrated: boolean;
+  sourcePath: string | null;
+  targetPath: string;
+}
+
+/**
+ * Safely migrates a legacy chaospulse.db (including SQLite WAL/SHM sidecars)
+ * to brownout.db by COPYING rather than deleting, preserving the original backup.
+ */
+export function migrateLegacyDatabase(dbPath: string): DbMigrationResult {
+  if (dbPath === ':memory:') {
+    return { migrated: false, sourcePath: null, targetPath: dbPath };
+  }
+  const dir = path.dirname(dbPath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const legacyPath = path.join(dir, 'chaospulse.db');
+  const targetExists = fs.existsSync(dbPath);
+  const legacyExists = fs.existsSync(legacyPath);
+
+  if (!targetExists && legacyExists && path.resolve(legacyPath) !== path.resolve(dbPath)) {
+    // Copy WAL/SHM sidecars first so uncommitted frames are preserved before the main DB appears.
+    for (const suffix of ['-wal', '-shm']) {
+      const legacySidecar = `${legacyPath}${suffix}`;
+      const targetSidecar = `${dbPath}${suffix}`;
+      if (fs.existsSync(legacySidecar) && !fs.existsSync(targetSidecar)) {
+        fs.copyFileSync(legacySidecar, targetSidecar);
+      }
+    }
+    fs.copyFileSync(legacyPath, dbPath);
+    console.log(`[brownout] migrated chaospulse.db -> ${path.basename(dbPath)}`);
+    return { migrated: true, sourcePath: legacyPath, targetPath: dbPath };
+  }
+
+  console.log(`[brownout] loaded database ${dbPath}`);
+  return { migrated: false, sourcePath: null, targetPath: dbPath };
+}
+
+export class BrownoutDb {
   public readonly db: Database.Database;
+  public readonly migration: DbMigrationResult;
 
   constructor(dbPath: string) {
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    }
+    this.migration = migrateLegacyDatabase(dbPath);
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
@@ -222,7 +270,51 @@ export class ChaosPulseDb {
         FOREIGN KEY (hardened_run_id) REFERENCES runs(id) ON DELETE CASCADE,
         FOREIGN KEY (target_id) REFERENCES targets(id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS drill_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        curr_hash TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ledger_ts
+        ON drill_ledger (ts);
+
+      CREATE TRIGGER IF NOT EXISTS trg_drill_ledger_no_update
+      BEFORE UPDATE ON drill_ledger
+      BEGIN
+        SELECT RAISE(ABORT, 'drill_ledger is append-only');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_drill_ledger_no_delete
+      BEFORE DELETE ON drill_ledger
+      BEGIN
+        SELECT RAISE(ABORT, 'drill_ledger is append-only');
+      END;
     `);
+
+    // Safe idempotent migration for pre-Phase-2 runs table
+    const runCols = this.db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
+    if (!runCols.some((c) => c.name === 'diagnoses_json')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN diagnoses_json TEXT NOT NULL DEFAULT '[]'");
+    }
+
+    // Seed genesis ledger entry if empty so the hash chain starts cleanly
+    const ledgerCount = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM drill_ledger').get() as { cnt: number }
+    ).cnt;
+    if (ledgerCount === 0) {
+      const existingRuns = (
+        this.db.prepare('SELECT COUNT(*) AS cnt FROM runs').get() as { cnt: number }
+      ).cnt;
+      this.appendLedgerEvent('LEDGER_INITIALIZED', {
+        existingRuns,
+        note: 'SHA-256 append-only drill ledger armed'
+      });
+    }
   }
 
   private seedDefaultTargets(): void {
@@ -282,6 +374,7 @@ export class ChaosPulseDb {
       resilienceConfig: JSON.parse(String(row.resilience_json)),
       summary: row.summary_json ? JSON.parse(String(row.summary_json)) : null,
       report: row.report_json ? JSON.parse(String(row.report_json)) : null,
+      diagnoses: row.diagnoses_json ? (JSON.parse(String(row.diagnoses_json)) as DiagnosticFinding[]) : [],
       exitReason: row.exit_reason === null ? null : String(row.exit_reason),
       errorMessage: row.error_message === null ? null : String(row.error_message),
       startedAt: row.started_at === null ? null : String(row.started_at),
@@ -353,15 +446,20 @@ export class ChaosPulseDb {
     return info.changes > 0;
   }
 
-  createRun(input: Omit<RunRecord, 'summary' | 'report' | 'exitReason' | 'errorMessage' | 'startedAt' | 'endedAt' | 'createdAt'>): RunRecord {
+  createRun(
+    input: Omit<
+      RunRecord,
+      'summary' | 'report' | 'diagnoses' | 'exitReason' | 'errorMessage' | 'startedAt' | 'endedAt' | 'createdAt'
+    >
+  ): RunRecord {
     const createdAt = new Date().toISOString();
     this.db
       .prepare(`
         INSERT INTO runs (
           id, target_id, label, mode, status, engine_mode, seed,
-          schedule_json, chaos_json, resilience_json, created_at
+          schedule_json, chaos_json, resilience_json, diagnoses_json, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
       `)
       .run(
         input.id,
@@ -380,6 +478,7 @@ export class ChaosPulseDb {
       ...input,
       summary: null,
       report: null,
+      diagnoses: [],
       exitReason: null,
       errorMessage: null,
       startedAt: null,
@@ -400,12 +499,13 @@ export class ChaosPulseDb {
     exitReason: string,
     summary: Record<string, unknown> | null,
     report: Record<string, unknown> | null,
-    errorMessage: string | null = null
+    errorMessage: string | null = null,
+    diagnoses: DiagnosticFinding[] = []
   ): void {
     this.db
       .prepare(`
         UPDATE runs
-        SET status = ?, exit_reason = ?, summary_json = ?, report_json = ?, error_message = ?, ended_at = ?
+        SET status = ?, exit_reason = ?, summary_json = ?, report_json = ?, diagnoses_json = ?, error_message = ?, ended_at = ?
         WHERE id = ?
       `)
       .run(
@@ -413,10 +513,17 @@ export class ChaosPulseDb {
         exitReason,
         summary ? JSON.stringify(summary) : null,
         report ? JSON.stringify(report) : null,
+        JSON.stringify(diagnoses),
         errorMessage,
         new Date().toISOString(),
         id
       );
+  }
+
+  updateRunDiagnoses(id: string, diagnoses: DiagnosticFinding[]): void {
+    this.db
+      .prepare('UPDATE runs SET diagnoses_json = ? WHERE id = ?')
+      .run(JSON.stringify(diagnoses), id);
   }
 
   getRun(id: string): RunRecord | null {
@@ -647,7 +754,97 @@ export class ChaosPulseDb {
     return info.changes > 0;
   }
 
+  appendLedgerEvent(
+    eventType: string,
+    payload: Record<string, unknown>,
+    ts: string = new Date().toISOString()
+  ): LedgerEntryRecord {
+    const appendTx = this.db.transaction((): LedgerEntryRecord => {
+      const prevRow = this.db
+        .prepare('SELECT curr_hash FROM drill_ledger ORDER BY id DESC LIMIT 1')
+        .get() as { curr_hash: string } | undefined;
+      const prevHash = prevRow ? String(prevRow.curr_hash) : GENESIS_HASH;
+      const payloadJson = canonicalJson(payload);
+      const currHash = computeLedgerHash(prevHash, ts, eventType, payloadJson);
+      const info = this.db
+        .prepare(
+          'INSERT INTO drill_ledger (ts, event_type, payload_json, prev_hash, curr_hash) VALUES (?, ?, ?, ?, ?)'
+        )
+        .run(ts, eventType, payloadJson, prevHash, currHash);
+      return {
+        id: Number(info.lastInsertRowid),
+        ts,
+        eventType,
+        payloadJson,
+        payload,
+        prevHash,
+        currHash
+      };
+    });
+    return appendTx();
+  }
+
+  listLedgerEntries(opts?: {
+    limit?: number;
+    offset?: number;
+    eventType?: string;
+  }): { entries: LedgerEntryRecord[]; total: number; limit: number; offset: number } {
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 25)));
+    const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
+    const whereClause = opts?.eventType ? 'WHERE event_type = ?' : '';
+    const params: unknown[] = opts?.eventType ? [opts.eventType] : [];
+
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM drill_ledger ${whereClause}`)
+      .get(...params) as { cnt: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, ts, event_type, payload_json, prev_hash, curr_hash
+         FROM drill_ledger ${whereClause}
+         ORDER BY id DESC LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset) as Record<string, unknown>[];
+
+    const entries: LedgerEntryRecord[] = rows.map((r) => ({
+      id: Number(r.id),
+      ts: String(r.ts),
+      eventType: String(r.event_type),
+      payloadJson: String(r.payload_json),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+      prevHash: String(r.prev_hash),
+      currHash: String(r.curr_hash)
+    }));
+
+    return { entries, total: totalRow.cnt, limit, offset };
+  }
+
+  verifyLedger(): LedgerVerificationResult {
+    const rows = this.db
+      .prepare(
+        'SELECT id, ts, event_type, payload_json, prev_hash, curr_hash FROM drill_ledger ORDER BY id ASC'
+      )
+      .all() as Record<string, unknown>[];
+    return verifyLedgerChain(
+      rows.map((r) => ({
+        id: Number(r.id),
+        ts: String(r.ts),
+        eventType: String(r.event_type),
+        payloadJson: String(r.payload_json),
+        prevHash: String(r.prev_hash),
+        currHash: String(r.curr_hash)
+      }))
+    );
+  }
+
+  getLedgerLength(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM drill_ledger').get() as { cnt: number };
+    return row.cnt;
+  }
+
   close(): void {
     this.db.close();
   }
 }
+
+export { BrownoutDb as ChaosPulseDb };

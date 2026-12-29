@@ -1,26 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Activity,
-  FileText,
-  GitCompare,
-  History,
-  LayoutDashboard,
-  Menu,
-  Radar,
-  Search,
-  Server,
-  Zap
-} from 'lucide-react';
-import { CircuitBreakerHud } from './components/CircuitBreakerHud';
-import { CommandPalette, PaletteAction } from './components/CommandPalette';
-import { ComparisonMatrix } from './components/ComparisonMatrix';
-import { DiagnosticReport } from './components/DiagnosticReport';
-import { FaultTimeline } from './components/FaultTimeline';
-import { LiveTelemetry } from './components/LiveTelemetry';
-import { OverviewPage } from './components/OverviewPage';
-import { RunHistory } from './components/RunHistory';
-import { ScenarioBuilder } from './components/ScenarioBuilder';
-import { TargetsPage } from './components/TargetsPage';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ConsolePage, ConsoleTab } from './components/ConsolePage';
+import { LandingPage } from './components/LandingPage';
 import { ToastMessage, ToastStack } from './components/Toasts';
 import { api } from './lib/api';
 import { SCENARIO_PRESETS, ScenarioPreset } from './lib/presets';
@@ -29,6 +9,7 @@ import {
   AbComparisonRecord,
   ChaosConfig,
   CircuitEvent,
+  DiagnosticFinding,
   HealthResponse,
   OverviewResponse,
   ResilienceConfig,
@@ -40,22 +21,25 @@ import {
   TelemetryPoint
 } from './types';
 
-type View = 'overview' | 'live' | 'compare' | 'report' | 'targets' | 'history';
+type AppRoute = 'landing' | 'console';
 
-const VIEW_TITLES: Record<View, { title: string; subtitle: string }> = {
-  overview: { title: 'Overview', subtitle: 'Resilience lab summary & quick-launch presets' },
-  live: { title: 'Live War Room', subtitle: 'Real-time 1 Hz telemetry, SVG breaker & live fault controls' },
-  compare: { title: 'A/B Benchmarks', subtitle: 'Deterministic side-by-side baseline vs hardened deltas' },
-  report: { title: 'Diagnostic Report', subtitle: 'Root-cause evidence, config patch & CLI replay' },
-  targets: { title: 'Upstream Targets', subtitle: 'SSRF-guarded endpoint registry & live health checks' },
-  history: { title: 'Run History', subtitle: 'Searchable archive with pairwise comparison' }
-};
+const VALID_TABS: ConsoleTab[] = ['timeline', 'swimlanes', 'diff', 'ledger', 'control'];
+
+function readRouteFromLocation(): AppRoute {
+  return /^\/console(\/|$)/.test(window.location.pathname) ? 'console' : 'landing';
+}
+
+function readTabFromLocation(): ConsoleTab {
+  const hash = window.location.hash.replace(/^#/, '').toLowerCase() as ConsoleTab;
+  return VALID_TABS.includes(hash) ? hash : 'timeline';
+}
 
 export const App: React.FC = () => {
-  const [view, setView] = useState<View>('overview');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [route, setRoute] = useState<AppRoute>(() => readRouteFromLocation());
+  const [consoleTab, setConsoleTab] = useState<ConsoleTab>(() => readTabFromLocation());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [abortingAll, setAbortingAll] = useState(false);
+  const [justAborted, setJustAborted] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -79,16 +63,21 @@ export const App: React.FC = () => {
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [circuitEvents, setCircuitEvents] = useState<CircuitEvent[]>([]);
   const [analytics, setAnalytics] = useState<RunAnalytics | null>(null);
-  const [reportMarkdown, setReportMarkdown] = useState<string>('');
+  const [diagnoses, setDiagnoses] = useState<DiagnosticFinding[]>([]);
 
   const [comparisons, setComparisons] = useState<AbComparisonRecord[]>([]);
   const [selectedComparison, setSelectedComparison] = useState<AbComparisonRecord | null>(null);
   const [baselineTel, setBaselineTel] = useState<TelemetryPoint[]>([]);
   const [hardenedTel, setHardenedTel] = useState<TelemetryPoint[]>([]);
+  const [baselineDiagnoses, setBaselineDiagnoses] = useState<DiagnosticFinding[]>([]);
+  const [hardenedDiagnoses, setHardenedDiagnoses] = useState<DiagnosticFinding[]>([]);
   const [activeAbStatus, setActiveAbStatus] = useState<string | null>(null);
 
   const selectedRunIdRef = useRef<string | null>(null);
   selectedRunIdRef.current = selectedRun?.id ?? null;
+
+  const routeRef = useRef<AppRoute>(route);
+  routeRef.current = route;
 
   const pushToast = useCallback((tone: ToastMessage['tone'], title: string, detail?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -102,6 +91,36 @@ export const App: React.FC = () => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const navigateTo = useCallback((nextRoute: AppRoute, nextTab?: ConsoleTab) => {
+    const targetTab = nextTab ?? 'timeline';
+    const nextUrl = nextRoute === 'landing' ? '/' : `/console#${targetTab}`;
+    if (window.location.pathname + window.location.hash !== nextUrl) {
+      window.history.pushState(null, '', nextUrl);
+    }
+    setRoute(nextRoute);
+    if (nextRoute === 'console') {
+      setConsoleTab(targetTab);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const handleChangeTab = useCallback((nextTab: ConsoleTab) => {
+    setConsoleTab(nextTab);
+    const nextUrl = `/console#${nextTab}`;
+    if (window.location.pathname + window.location.hash !== nextUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(readRouteFromLocation());
+      setConsoleTab(readTabFromLocation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const loadRunDetail = useCallback(async (runId: string) => {
     try {
       const detail = await api.getRun(runId);
@@ -109,8 +128,7 @@ export const App: React.FC = () => {
       setTelemetry(detail.telemetry);
       setCircuitEvents(detail.circuitEvents);
       setAnalytics(detail.analytics);
-      const rep = await api.getRunReport(runId);
-      setReportMarkdown(rep.markdown);
+      setDiagnoses(detail.diagnoses ?? []);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
@@ -122,7 +140,8 @@ export const App: React.FC = () => {
       setSelectedComparison(detail.comparison);
       setBaselineTel(detail.baselineTelemetry);
       setHardenedTel(detail.hardenedTelemetry);
-      setReportMarkdown(detail.comparison.reportMarkdown);
+      setBaselineDiagnoses(detail.baselineDiagnoses ?? []);
+      setHardenedDiagnoses(detail.hardenedDiagnoses ?? []);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     }
@@ -141,7 +160,6 @@ export const App: React.FC = () => {
     setTargets(tRes.targets);
     setSelectedTargetId((prev) => {
       if (prev && tRes.targets.some((t) => t.id === prev)) return prev;
-      // Prefer a local loopback target when running outside Docker
       const local = tRes.targets.find((t) => t.baseUrl.includes('127.0.0.1'));
       return local?.id ?? tRes.targets[0]?.id ?? '';
     });
@@ -166,19 +184,6 @@ export const App: React.FC = () => {
     })();
   }, [refreshAll, loadRunDetail, loadComparisonDetail]);
 
-  // Global Cmd+K / Ctrl+K listener
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen((open) => !open);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  // WebSocket live event stream
   useEffect(() => {
     const sock = new ChaosSocket();
     const unsubStatus = sock.onStatusChange(setWsConnected);
@@ -191,7 +196,7 @@ export const App: React.FC = () => {
         setCircuitEvents([]);
         setAnalytics(null);
         setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-        pushToast('info', `Run started: ${run.label}`, `${run.mode} · seed=${run.seed ?? 'rand'}`);
+        pushToast('info', `Drill started: ${run.label}`, `${run.mode} · seed=${run.seed ?? 'rand'}`);
       } else if (msg.event === 'run:tick') {
         const pt = msg.payload as TelemetryPoint;
         if (pt.runId === selectedRunIdRef.current) {
@@ -213,16 +218,24 @@ export const App: React.FC = () => {
           setChaos(p.chaos);
         }
       } else if (msg.event === 'run:completed') {
-        const payload = msg.payload as { run: RunRecord; analytics: RunAnalytics };
+        const payload = msg.payload as {
+          run: RunRecord;
+          analytics: RunAnalytics;
+          diagnoses?: DiagnosticFinding[];
+        };
         setActiveRunId((prev) => (prev === payload.run.id ? null : prev));
         setRuns((prev) => [payload.run, ...prev.filter((r) => r.id !== payload.run.id)]);
         if (payload.run.id === selectedRunIdRef.current) {
           setSelectedRun(payload.run);
           setAnalytics(payload.analytics);
-          void api.getRunReport(payload.run.id).then((r) => setReportMarkdown(r.markdown));
+          setDiagnoses(payload.diagnoses ?? []);
         }
         void api.getOverview().then(setOverview);
-        pushToast('ok', `Run ${payload.run.status}: ${payload.run.label}`, `p95 med ${payload.analytics.p95Median.toFixed(1)}ms`);
+        pushToast(
+          'ok',
+          `Drill ${payload.run.status}: ${payload.run.label}`,
+          `p95 med ${payload.analytics.p95Median.toFixed(1)}ms`
+        );
       } else if (msg.event === 'comparison:updated') {
         const payload = msg.payload as {
           comparisonId: string;
@@ -235,16 +248,44 @@ export const App: React.FC = () => {
           setActiveAbStatus(payload.phase ?? 'running');
         } else if (payload.status === 'completed' && payload.comparison) {
           setActiveAbStatus(null);
-          setComparisons((prev) => [payload.comparison!, ...prev.filter((c) => c.id !== payload.comparison!.id)]);
+          setComparisons((prev) => [
+            payload.comparison!,
+            ...prev.filter((c) => c.id !== payload.comparison!.id)
+          ]);
           void loadComparisonDetail(payload.comparison.id);
           void api.getOverview().then(setOverview);
-          setView('compare');
-          pushToast('ok', 'A/B Benchmark Ready', `seed=${payload.comparison.seed}`);
+          if (routeRef.current === 'console') {
+            handleChangeTab('diff');
+          }
+          pushToast('ok', 'A/B diff ready', `seed=${payload.comparison.seed}`);
         } else if (payload.status === 'error') {
           setActiveAbStatus(null);
           setErrorBanner(payload.error ?? 'A/B spike runner failed');
           pushToast('err', 'A/B runner failed', payload.error);
         }
+      } else if (msg.event === 'faults:aborted_all') {
+        const p = msg.payload as { clearedRules: number; stoppedDrill: boolean };
+        setActiveRunId(null);
+        setActiveAbStatus(null);
+        pushToast(
+          'warn',
+          'Abort All executed',
+          `Cleared ${p.clearedRules} rule(s)${p.stoppedDrill ? ' and stopped active drill' : ''}.`
+        );
+      } else if (msg.event === 'run:auto_aborted') {
+        const p = msg.payload as {
+          runId: string;
+          breakingPointRps: number;
+          reason: string;
+          clearedRules: number;
+        };
+        setActiveRunId(null);
+        setActiveAbStatus(null);
+        pushToast(
+          'err',
+          `AUTO_ABORT at ${p.breakingPointRps} RPS`,
+          `Trigger: ${p.reason} · cleared ${p.clearedRules} fault rule(s)`
+        );
       }
     });
     sock.connect();
@@ -253,66 +294,89 @@ export const App: React.FC = () => {
       unsubMsg();
       sock.disconnect();
     };
-  }, [loadComparisonDetail, pushToast]);
-
-  const navigate = (v: View) => {
-    setView(v);
-    setMobileNavOpen(false);
-  };
+  }, [loadComparisonDetail, handleChangeTab, pushToast]);
 
   const handleLaunchRun = useCallback(
-    async (mode: 'baseline' | 'hardened' | 'custom', overrideTargetId?: string, overrideCfg?: {
-      label: string;
-      seed: number;
-      schedule: ScheduleConfig;
-      chaos: ChaosConfig;
-      resilience: ResilienceConfig;
-    }) => {
+    async (
+      mode: 'baseline' | 'hardened' | 'custom',
+      overrideTargetId?: string,
+      overrideCfg?: {
+        label: string;
+        seed: number;
+        schedule: ScheduleConfig;
+        chaos: ChaosConfig;
+        resilience: ResilienceConfig;
+      }
+    ) => {
       setErrorBanner(null);
       const tId = overrideTargetId ?? selectedTargetId;
       if (!tId) {
-        pushToast('warn', 'No target selected', 'Add an upstream target first.');
+        pushToast('warn', 'No target selected', 'Register an allowlisted upstream target first.');
         return;
       }
       try {
-        const cfg = overrideCfg ?? { label: runLabel.trim() || `${mode} run`, seed, schedule, chaos, resilience };
+        const cfg = overrideCfg ?? {
+          label: runLabel.trim() || `${mode} drill`,
+          seed,
+          schedule,
+          chaos,
+          resilience
+        };
         const { run } = await api.createRun({ targetId: tId, mode, ...cfg });
         setSelectedRun(run);
         setActiveRunId(run.id);
         setTelemetry([]);
         setCircuitEvents([]);
         setAnalytics(null);
-        setView('live');
+        handleChangeTab('timeline');
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setErrorBanner(msg);
-        pushToast('err', 'Failed to launch run', msg);
+        pushToast('err', 'Failed to launch drill', msg);
       }
     },
-    [selectedTargetId, runLabel, seed, schedule, chaos, resilience, pushToast]
+    [selectedTargetId, runLabel, seed, schedule, chaos, resilience, handleChangeTab, pushToast]
   );
 
   const handleLaunchAbSpike = useCallback(
-    async (overrideTargetId?: string, overrideCfg?: {
-      label: string;
-      seed: number;
-      schedule: ScheduleConfig;
-      chaos: ChaosConfig;
-      resilience: ResilienceConfig;
-    }) => {
+    async (
+      overrideTargetId?: string,
+      overrideCfg?: {
+        label: string;
+        seed: number;
+        schedule: ScheduleConfig;
+        chaos: ChaosConfig;
+        resilience: ResilienceConfig;
+      }
+    ) => {
       setErrorBanner(null);
       const tId = overrideTargetId ?? selectedTargetId;
       if (!tId) {
-        pushToast('warn', 'No target selected', 'Add an upstream target first.');
+        pushToast('warn', 'No target selected', 'Register an allowlisted upstream target first.');
         return;
       }
       try {
-        const cfg = overrideCfg ?? { label: runLabel.trim() || 'A/B Spike', seed, schedule, chaos, resilience };
+        const cfg = overrideCfg ?? {
+          label: runLabel.trim() || 'A/B Spike',
+          seed,
+          schedule,
+          chaos,
+          resilience
+        };
         setActiveAbStatus('baseline');
         const spikeSchedule: ScheduleConfig =
-          cfg.schedule.profile === 'spike' || cfg.schedule.profile === 'ramp' || cfg.schedule.profile === 'constant'
+          cfg.schedule.profile === 'spike' ||
+          cfg.schedule.profile === 'ramp' ||
+          cfg.schedule.profile === 'constant'
             ? cfg.schedule
-            : { ...cfg.schedule, profile: 'spike', baselineRps: 20, spikeRps: 90, spikeStartSec: 5, spikeDurationSec: 5 };
+            : {
+                ...cfg.schedule,
+                profile: 'spike',
+                baselineRps: 20,
+                spikeRps: 90,
+                spikeStartSec: 5,
+                spikeDurationSec: 5
+              };
         const res = await api.launchAbSpike({
           targetId: tId,
           seed: cfg.seed,
@@ -325,7 +389,7 @@ export const App: React.FC = () => {
         setSelectedRun(res.baselineRun);
         setTelemetry([]);
         setCircuitEvents([]);
-        setView('live');
+        handleChangeTab('timeline');
       } catch (err) {
         setActiveAbStatus(null);
         const msg = err instanceof Error ? err.message : String(err);
@@ -333,7 +397,7 @@ export const App: React.FC = () => {
         pushToast('err', 'Failed to start A/B runner', msg);
       }
     },
-    [selectedTargetId, runLabel, seed, schedule, chaos, resilience, pushToast]
+    [selectedTargetId, runLabel, seed, schedule, chaos, resilience, handleChangeTab, pushToast]
   );
 
   const handleApplyPreset = useCallback(
@@ -344,7 +408,6 @@ export const App: React.FC = () => {
       setSeed(preset.seed);
       setRunLabel(preset.name);
 
-      // Smart target match (prefers local 127.0.0.1 target if available!)
       let chosenTarget = selectedTargetId;
       if (preset.preferTargetSubstring) {
         const sub = preset.preferTargetSubstring.toLowerCase();
@@ -365,11 +428,11 @@ export const App: React.FC = () => {
           resilience: preset.resilience
         });
       } else {
-        setView('live');
-        pushToast('info', `Loaded preset: ${preset.name}`, 'Adjust sliders in Scenario Builder and launch.');
+        handleChangeTab('control');
+        pushToast('info', `Loaded preset: ${preset.name}`, 'Adjust rules and launch when ready.');
       }
     },
-    [selectedTargetId, targets, handleLaunchAbSpike, pushToast]
+    [selectedTargetId, targets, handleLaunchAbSpike, handleChangeTab, pushToast]
   );
 
   const handleLiveChaosPatch = async (patch: Partial<ChaosConfig>) => {
@@ -377,9 +440,13 @@ export const App: React.FC = () => {
     try {
       const res = await api.patchRunChaos(activeRunId, patch);
       setChaos(res.chaos);
-      pushToast('warn', 'Live chaos updated', `5xx=${Math.round(res.chaos.error5xxRate * 100)}% · lat=${res.chaos.latencyMs}ms · rst=${Math.round(res.chaos.connectionResetRate * 100)}%`);
+      pushToast(
+        'warn',
+        'Live fault updated',
+        `5xx=${Math.round(res.chaos.error5xxRate * 100)}% · lat=${res.chaos.latencyMs}ms · rst=${Math.round(res.chaos.connectionResetRate * 100)}%`
+      );
     } catch (err) {
-      pushToast('err', 'Chaos patch failed', err instanceof Error ? err.message : String(err));
+      pushToast('err', 'Fault patch failed', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -390,6 +457,26 @@ export const App: React.FC = () => {
       pushToast('warn', 'Stop requested', `Draining active sockets for ${activeRunId}`);
     } catch (err) {
       pushToast('err', 'Stop failed', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAbortAll = async () => {
+    setAbortingAll(true);
+    try {
+      const res = await api.abortAllFaults();
+      setActiveRunId(null);
+      setActiveAbStatus(null);
+      setJustAborted(true);
+      pushToast(
+        'ok',
+        'All faults aborted',
+        `Cleared ${res.clearedRules} rule(s) · drill stopped: ${res.stoppedDrill ? 'yes' : 'no'}`
+      );
+      window.setTimeout(() => setJustAborted(false), 2200);
+    } catch (err) {
+      pushToast('err', 'Abort All failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setAbortingAll(false);
     }
   };
 
@@ -413,27 +500,16 @@ export const App: React.FC = () => {
     pushToast(up > 0 ? 'ok' : 'warn', `Pinged ${Object.keys(results).length} targets`, `${up} reachable`);
   };
 
-  const handleCreateTarget = async (payload: { name: string; baseUrl: string; method: string; expectJson: boolean }) => {
+  const handleCreateTarget = async (payload: {
+    name: string;
+    baseUrl: string;
+    method: string;
+    expectJson: boolean;
+  }) => {
     const { target } = await api.createTarget(payload);
     setTargets((prev) => [...prev, target]);
     setSelectedTargetId(target.id);
     pushToast('ok', 'Target registered', target.baseUrl);
-  };
-
-  const handleUpdateTarget = async (
-    id: string,
-    payload: { name: string; baseUrl: string; method: string; expectJson: boolean }
-  ) => {
-    const { target } = await api.updateTarget(id, payload);
-    setTargets((prev) => prev.map((t) => (t.id === id ? target : t)));
-    pushToast('ok', 'Target updated', target.name);
-  };
-
-  const handleDeleteTarget = async (id: string) => {
-    await api.deleteTarget(id);
-    setTargets((prev) => prev.filter((t) => t.id !== id));
-    void api.getOverview().then(setOverview);
-    pushToast('info', 'Target removed');
   };
 
   const handleRegisterLocals = async () => {
@@ -441,22 +517,11 @@ export const App: React.FC = () => {
     setTargets(res.targets);
     const firstLocal = res.targets.find((t) => t.baseUrl.includes('127.0.0.1:4001'));
     if (firstLocal) setSelectedTargetId(firstLocal.id);
-    pushToast('ok', res.created.length > 0 ? `Added ${res.created.length} local demo APIs` : 'Local demo APIs already registered');
+    pushToast(
+      'ok',
+      res.created.length > 0 ? `Added ${res.created.length} local demo APIs` : 'Local demo APIs already registered'
+    );
     void handlePingAll();
-  };
-
-  const handleDeleteRun = async (runId: string) => {
-    await api.deleteRun(runId);
-    setRuns((prev) => prev.filter((r) => r.id !== runId));
-    if (selectedRun?.id === runId) {
-      setSelectedRun(null);
-      setTelemetry([]);
-      setCircuitEvents([]);
-      setAnalytics(null);
-      setReportMarkdown('');
-    }
-    void api.getOverview().then(setOverview);
-    pushToast('info', 'Run deleted', runId);
   };
 
   const handleComparePair = async (baselineId: string, hardenedId: string) => {
@@ -464,302 +529,119 @@ export const App: React.FC = () => {
       const { comparison } = await api.pairComparison(baselineId, hardenedId);
       setComparisons((prev) => [comparison, ...prev]);
       await loadComparisonDetail(comparison.id);
-      setView('compare');
-      pushToast('ok', 'Custom A/B comparison generated', `${baselineId} vs ${hardenedId}`);
+      handleChangeTab('diff');
+      pushToast('ok', 'A/B diff generated', `${baselineId} vs ${hardenedId}`);
     } catch (err) {
       pushToast('err', 'Comparison failed', err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleDeleteComparison = async (id: string) => {
-    await api.deleteComparison(id);
-    const next = comparisons.filter((c) => c.id !== id);
-    setComparisons(next);
-    if (selectedComparison?.id === id) {
-      if (next.length > 0) {
-        await loadComparisonDetail(next[0].id);
-      } else {
-        setSelectedComparison(null);
-        setBaselineTel([]);
-        setHardenedTel([]);
-      }
+  const handleViewDemoDrill = useCallback(() => {
+    const preferredRun = runs.find((r) => r.status === 'completed') ?? runs[0];
+    if (preferredRun && preferredRun.id !== selectedRun?.id) {
+      void loadRunDetail(preferredRun.id);
     }
-    void api.getOverview().then(setOverview);
-    pushToast('info', 'Comparison deleted', id);
-  };
-
-  const isBusy = Boolean(activeRunId || activeAbStatus);
-
-  const paletteActions = useMemo<PaletteAction[]>(
-    () => [
-      { id: 'nav-overview', group: 'Navigate', label: 'Overview', run: () => navigate('overview') },
-      { id: 'nav-live', group: 'Navigate', label: 'Live War Room', run: () => navigate('live') },
-      { id: 'nav-compare', group: 'Navigate', label: 'A/B Benchmarks', run: () => navigate('compare') },
-      { id: 'nav-report', group: 'Navigate', label: 'Diagnostic Report', run: () => navigate('report') },
-      { id: 'nav-targets', group: 'Navigate', label: 'Upstream Targets', run: () => navigate('targets') },
-      { id: 'nav-history', group: 'Navigate', label: 'Run History', run: () => navigate('history') },
-      { id: 'act-ab', group: 'Actions', label: 'Run 1-Click A/B Spike Runner', hint: `seed=${seed}`, run: () => void handleLaunchAbSpike() },
-      { id: 'act-ping', group: 'Actions', label: 'Ping All Upstream Targets', run: () => void handlePingAll() },
-      { id: 'act-local', group: 'Actions', label: 'Register Local Demo APIs', run: () => void handleRegisterLocals() },
-      ...SCENARIO_PRESETS.map((p) => ({
-        id: `preset-${p.id}`,
-        group: 'Presets',
-        label: `Run ${p.name} (A/B)`,
-        hint: p.badge,
-        run: () => handleApplyPreset(p, true)
-      }))
-    ],
-    [seed, handleLaunchAbSpike, handleApplyPreset]
-  );
-
-  const meta = VIEW_TITLES[view];
+    navigateTo('console', 'timeline');
+  }, [runs, selectedRun?.id, loadRunDetail, navigateTo]);
 
   return (
-    <div className="shell">
-      {/* Left Navigation Sidebar */}
-      <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`}>
-        <div className="brand-lockup">
-          <div className="brand-icon">
-            <Radar size={17} />
-          </div>
-          <div>
-            <div className="brand-name">ChaosPulse</div>
-            <div className="brand-tag">resilience lab v1.0</div>
-          </div>
-        </div>
-
-        <div className="nav-section-label">Workspace</div>
-        <nav className="sidebar-nav" aria-label="Main navigation">
-          <button type="button" className={`sidebar-item ${view === 'overview' ? 'active' : ''}`} onClick={() => navigate('overview')}>
-            <span className="inline-flex"><LayoutDashboard size={15} /> Overview</span>
-          </button>
-          <button type="button" className={`sidebar-item ${view === 'live' ? 'active' : ''}`} onClick={() => navigate('live')}>
-            <span className="inline-flex"><Activity size={15} /> War Room</span>
-            {activeRunId && <span className="dot pulse text-cyan" />}
-          </button>
-          <button type="button" className={`sidebar-item ${view === 'compare' ? 'active' : ''}`} onClick={() => navigate('compare')}>
-            <span className="inline-flex"><GitCompare size={15} /> A/B Studio</span>
-            <span className="nav-count">{comparisons.length}</span>
-          </button>
-          <button type="button" className={`sidebar-item ${view === 'report' ? 'active' : ''}`} onClick={() => navigate('report')}>
-            <span className="inline-flex"><FileText size={15} /> Reports</span>
-          </button>
-
-          <div className="nav-section-label">Registry</div>
-          <button type="button" className={`sidebar-item ${view === 'targets' ? 'active' : ''}`} onClick={() => navigate('targets')}>
-            <span className="inline-flex"><Server size={15} /> Targets</span>
-            <span className="nav-count">{targets.length}</span>
-          </button>
-          <button type="button" className={`sidebar-item ${view === 'history' ? 'active' : ''}`} onClick={() => navigate('history')}>
-            <span className="inline-flex"><History size={15} /> Run History</span>
-            <span className="nav-count">{runs.length}</span>
-          </button>
-        </nav>
-
-        <div className="sidebar-footer">
-          <button type="button" className="cmd-trigger" onClick={() => setPaletteOpen(true)}>
-            <span className="inline-flex"><Search size={13} /> Quick actions</span>
-            <span className="kbd">⌘K</span>
-          </button>
-          <div className="sidebar-meta">
-            <div className="flex-between" style={{ fontSize: 10.5 }}>
-              <span className="text-muted">WebSocket</span>
-              <span className={`mono ${wsConnected ? 'text-emerald' : 'text-red'}`}>
-                {wsConnected ? 'CONNECTED' : 'OFFLINE'}
-              </span>
-            </div>
-            <div className="flex-between" style={{ fontSize: 10.5 }}>
-              <span className="text-muted">Engine</span>
-              <span className={`mono ${health?.engineMode === 'cpp' ? 'text-emerald' : 'text-amber'}`}>
-                {health?.engineMode === 'cpp' ? 'C++20 NATIVE' : 'NODE-FALLBACK'}
-              </span>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Column */}
-      <div className="main-area">
-        <header className="topbar">
-          <div className="topbar-title-wrap">
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost mobile-menu-btn"
-              onClick={() => setMobileNavOpen((o) => !o)}
-              aria-label="Toggle menu"
+    <>
+      {route === 'landing' ? (
+        <LandingPage
+          onOpenConsole={(tab) => navigateTo('console', tab ?? 'timeline')}
+          onViewDemoDrill={handleViewDemoDrill}
+        />
+      ) : (
+        <>
+          {errorBanner && (
+            <div
+              role="alert"
+              style={{
+                background: '#1E1414',
+                borderBottom: '1px solid rgba(207,85,85,0.45)',
+                color: '#E6B3B3',
+                padding: '9px 28px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 12,
+                fontSize: 12,
+                fontFamily: 'var(--font-mono)'
+              }}
             >
-              <Menu size={16} />
-            </button>
-            <span className="topbar-title">{meta.title}</span>
-            <span className="topbar-crumb">{meta.subtitle}</span>
-          </div>
-
-          <div className="topbar-actions">
-            <span className={`status-pill ${wsConnected ? 'ok' : 'err'}`}>
-              <span className={`dot ${wsConnected ? 'pulse' : ''}`} />
-              {wsConnected ? 'LIVE' : 'DISCONNECTED'}
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm btn-emerald"
-              disabled={isBusy || !selectedTargetId}
-              onClick={() => void handleLaunchAbSpike()}
-            >
-              <Zap size={12} /> Run A/B Spike
-            </button>
-          </div>
-        </header>
-
-        {errorBanner && (
-          <div style={{ padding: '14px 24px 0', maxWidth: 1480, width: '100%', margin: '0 auto' }}>
-            <div className="alert alert-err">
               <span>{errorBanner}</span>
               <button
                 type="button"
-                className="btn btn-sm"
-                style={{ marginLeft: 'auto' }}
                 onClick={() => setErrorBanner(null)}
+                style={{
+                  marginLeft: 'auto',
+                  background: 'transparent',
+                  border: '1px solid rgba(255,255,255,0.18)',
+                  color: '#EFEEEA',
+                  borderRadius: 6,
+                  padding: '3px 9px',
+                  fontSize: 11,
+                  cursor: 'pointer'
+                }}
               >
                 Dismiss
               </button>
             </div>
-          </div>
-        )}
-
-        {view === 'overview' && (
-          <OverviewPage
+          )}
+          <ConsolePage
+            tab={consoleTab}
+            onChangeTab={handleChangeTab}
+            onGoHome={() => navigateTo('landing')}
+            wsConnected={wsConnected}
+            health={health}
             overview={overview}
-            engineMode={health?.engineMode ?? 'node-fallback'}
-            isBusy={isBusy}
-            onApplyPreset={handleApplyPreset}
-            onOpenWarRoom={() => navigate('live')}
-            onOpenTargets={() => navigate('targets')}
-            onSelectRun={(id) => {
-              void loadRunDetail(id);
-              navigate('live');
-            }}
-            onOpenComparison={(id) => {
-              void loadComparisonDetail(id);
-              navigate('compare');
-            }}
-          />
-        )}
-
-        {view === 'live' && (
-          <div className="page">
-            <div className="war-room-grid">
-              <ScenarioBuilder
-                targets={targets}
-                selectedTargetId={selectedTargetId}
-                onSelectTarget={setSelectedTargetId}
-                onOpenTargets={() => navigate('targets')}
-                schedule={schedule}
-                onChangeSchedule={setSchedule}
-                chaos={chaos}
-                onChangeChaos={setChaos}
-                resilience={resilience}
-                onChangeResilience={setResilience}
-                seed={seed}
-                onChangeSeed={setSeed}
-                runLabel={runLabel}
-                onChangeLabel={setRunLabel}
-                activeRunId={activeRunId}
-                isBusy={isBusy}
-                onLaunchRun={(m) => void handleLaunchRun(m)}
-                onLaunchAbSpike={() => void handleLaunchAbSpike()}
-                onStopRun={() => void handleStopRun()}
-              />
-
-              <div className="stack">
-                <LiveTelemetry
-                  run={selectedRun}
-                  telemetry={telemetry}
-                  analytics={analytics}
-                  activeRunId={activeRunId}
-                  activeAbStatus={activeAbStatus}
-                  onLiveChaosPatch={(p) => void handleLiveChaosPatch(p)}
-                />
-                <div className="two-col">
-                  <CircuitBreakerHud run={selectedRun} telemetry={telemetry} events={circuitEvents} />
-                  <FaultTimeline telemetry={telemetry} />
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {view === 'compare' && (
-          <ComparisonMatrix
+            runs={runs}
+            selectedRun={selectedRun}
+            activeRunId={activeRunId}
+            activeAbStatus={activeAbStatus}
+            telemetry={telemetry}
+            circuitEvents={circuitEvents}
+            analytics={analytics}
+            diagnoses={diagnoses}
             comparisons={comparisons}
             selectedComparison={selectedComparison}
-            baselineTelemetry={baselineTel}
-            hardenedTelemetry={hardenedTel}
-            onSelectComparison={(id) => void loadComparisonDetail(id)}
-            onDeleteComparison={(id) => void handleDeleteComparison(id)}
-            activeAbStatus={activeAbStatus}
-          />
-        )}
-
-        {view === 'report' && (
-          <DiagnosticReport
-            title={
-              selectedComparison && reportMarkdown === selectedComparison.reportMarkdown
-                ? `Diagnostic Report · ${selectedComparison.id}`
-                : selectedRun
-                  ? `Diagnostic Report · ${selectedRun.label}`
-                  : 'Diagnostic Report'
-            }
-            markdown={reportMarkdown}
-            run={selectedRun}
-            comparisonId={
-              selectedComparison && reportMarkdown === selectedComparison.reportMarkdown
-                ? selectedComparison.id
-                : null
-            }
-            onCopied={(label) => pushToast('ok', label)}
-          />
-        )}
-
-        {view === 'targets' && (
-          <TargetsPage
+            baselineTel={baselineTel}
+            hardenedTel={hardenedTel}
+            baselineDiagnoses={baselineDiagnoses}
+            hardenedDiagnoses={hardenedDiagnoses}
             targets={targets}
             pingResults={pingResults}
+            selectedTargetId={selectedTargetId}
+            onSelectTarget={setSelectedTargetId}
+            schedule={schedule}
+            onChangeSchedule={setSchedule}
+            chaos={chaos}
+            onChangeChaos={setChaos}
+            resilience={resilience}
+            onChangeResilience={setResilience}
+            seed={seed}
+            onChangeSeed={setSeed}
+            runLabel={runLabel}
+            onChangeLabel={setRunLabel}
+            onSelectRun={(id) => void loadRunDetail(id)}
+            onSelectComparison={(id) => void loadComparisonDetail(id)}
+            onComparePair={(b, h) => void handleComparePair(b, h)}
+            onApplyPreset={handleApplyPreset}
+            onLaunchRun={(m) => void handleLaunchRun(m)}
+            onLaunchAbSpike={() => void handleLaunchAbSpike()}
+            onStopRun={() => void handleStopRun()}
+            onAbortAll={() => void handleAbortAll()}
+            abortingAll={abortingAll}
+            justAborted={justAborted}
+            onLiveChaosPatch={(p) => void handleLiveChaosPatch(p)}
             onPingTarget={handlePingTarget}
             onPingAll={handlePingAll}
             onCreateTarget={handleCreateTarget}
-            onUpdateTarget={handleUpdateTarget}
-            onDeleteTarget={handleDeleteTarget}
             onRegisterLocals={handleRegisterLocals}
-            onSelectForRun={(id) => {
-              setSelectedTargetId(id);
-              navigate('live');
-              pushToast('info', 'Target selected in War Room');
-            }}
           />
-        )}
-
-        {view === 'history' && (
-          <RunHistory
-            runs={runs}
-            selectedRunId={selectedRun?.id ?? null}
-            onSelectRun={(id) => {
-              void loadRunDetail(id);
-              navigate('live');
-            }}
-            onDeleteRun={(id) => void handleDeleteRun(id)}
-            onComparePair={(b, h) => void handleComparePair(b, h)}
-          />
-        )}
-      </div>
-
-      <CommandPalette
-        open={paletteOpen}
-        actions={paletteActions}
-        onClose={() => setPaletteOpen(false)}
-      />
-
+        </>
+      )}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
-    </div>
+    </>
   );
 };
 

@@ -1,15 +1,24 @@
+#!/usr/bin/env node
 import crypto from 'node:crypto';
 import http from 'node:http';
 import cors from 'cors';
 import express, { Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { ChaosProxyManager, DEFAULT_CHAOS_CONFIG, validateUpstreamTargetUrl } from './chaosProxy';
+import { executeBql } from './bql/engine';
+import { ChaosProxyManager, DEFAULT_CHAOS_CONFIG, SSRF_POLICY_ERROR, validateUpstreamTargetUrl } from './chaosProxy';
 import { config } from './config';
-import { ChaosPulseDb, RunRecord } from './db';
+import { BrownoutDb, RunRecord, TelemetryPointRecord } from './db';
 import { EngineRunner, EngineScheduleConfig, isCppEngineAvailable } from './engineRunner';
 import { logger, setLogLevel } from './logger';
-import { analyzeRun, computeAbDeltas } from './metrics/analytics';
+import { RunAnalyticsResult, analyzeRun, computeAbDeltas } from './metrics/analytics';
+import { DiagnosticFinding, diagnoseRun } from './metrics/diagnostics';
+import { mergeWorkerHistograms } from './metrics/hdrMerge';
+import {
+  recordAbortMetric,
+  recordInjectedFaultMetric,
+  renderPrometheusMetrics
+} from './metrics/prometheus';
 import {
   DiagnosticReportJson,
   generateAbComparisonReport,
@@ -19,7 +28,7 @@ import {
 
 setLogLevel(config.logLevel);
 
-const db = new ChaosPulseDb(config.dbPath);
+const db = new BrownoutDb(config.dbPath);
 const engineRunner = new EngineRunner();
 
 const app = express();
@@ -35,10 +44,65 @@ function broadcast(event: string, payload: unknown): void {
   }
 }
 
-const proxyManager = new ChaosProxyManager((circuitEvent) => {
-  const saved = db.insertCircuitEvent(circuitEvent);
-  broadcast('run:circuit', saved);
-});
+const proxyManager = new ChaosProxyManager(
+  (circuitEvent) => {
+    const saved = db.insertCircuitEvent(circuitEvent);
+    db.appendLedgerEvent('CIRCUIT_TRANSITION', {
+      runId: saved.runId,
+      fromState: saved.fromState,
+      toState: saved.toState,
+      reason: saved.reason,
+      failureRate: saved.failureRate
+    });
+    broadcast('run:circuit', saved);
+  },
+  (faultEv) => {
+    const metricType =
+      faultEv.faultType === 'http-5xx'
+        ? '503'
+        : faultEv.faultType === 'latency-jitter'
+          ? 'jitter'
+          : faultEv.faultType === 'malformed-json'
+            ? 'malformed_json'
+            : 'tcp_drop';
+    recordInjectedFaultMetric(metricType);
+    db.appendLedgerEvent('FAULT_INJECTED', {
+      runId: faultEv.runId,
+      faultType: faultEv.faultType,
+      placement: faultEv.placement,
+      ...faultEv.detail
+    });
+  }
+);
+
+function resolveRunDiagnoses(
+  run: RunRecord,
+  telemetry: TelemetryPointRecord[],
+  analytics: RunAnalyticsResult
+): DiagnosticFinding[] {
+  if (run.diagnoses && run.diagnoses.length > 0) {
+    return run.diagnoses;
+  }
+  if (telemetry.length === 0) {
+    return [];
+  }
+  const computed = diagnoseRun({
+    telemetry,
+    analytics,
+    scheduleConfig: run.scheduleConfig as { timeoutMs?: number; concurrency?: number; slo?: { availabilityTargetPct?: number; p95TargetMs?: number } },
+    chaosConfig: run.chaosConfig as { upstreamTimeoutMs?: number; error5xxRate?: number; latencyMs?: number },
+    resilienceConfig: run.resilienceConfig as {
+      requestTimeoutBudgetMs?: number;
+      retryPolicy?: { enabled?: boolean; maxRetries?: number };
+      circuitBreaker?: { enabled?: boolean };
+      cacheLayer?: { enabled?: boolean; allowStaleOnOpen?: boolean };
+    }
+  });
+  if (run.status !== 'running' && run.status !== 'queued' && computed.length > 0) {
+    db.updateRunDiagnoses(run.id, computed);
+  }
+  return computed;
+}
 
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -73,6 +137,18 @@ const ScheduleSchema = z.object({
   spikeStartSec: z.number().min(0).max(config.limits.maxDurationSec).optional(),
   spikeDurationSec: z.number().min(0.5).max(config.limits.maxDurationSec).optional(),
   steps: z.array(z.object({ atSec: z.number().min(0), rps: z.number().min(0).max(config.limits.maxTargetRps) })).optional(),
+  adaptiveRamp: z
+    .object({
+      enabled: z.boolean().default(false),
+      startRps: z.number().min(1).max(config.limits.maxTargetRps).default(10),
+      stepRps: z.number().min(1).max(config.limits.maxTargetRps).default(15),
+      stepSeconds: z.number().min(0.5).max(60).default(3),
+      maxRps: z.number().min(1).max(config.limits.maxTargetRps).default(150),
+      maxBurnRate: z.number().min(0.1).max(1000).default(14.4),
+      maxP99Ms: z.number().min(1).max(60_000).default(250),
+      availabilityTargetPct: z.number().min(50).max(99.999).default(99.0)
+    })
+    .optional(),
   concurrency: z.number().int().min(1).max(config.limits.maxConcurrency).default(25),
   timeoutMs: z.number().int().min(100).max(30_000).default(5000),
   connectTimeoutMs: z.number().int().min(100).max(15_000).default(3000),
@@ -91,6 +167,13 @@ const ChaosSchema = z.object({
   connectionResetRate: z.number().min(0).max(1).default(0),
   latencyMs: z.number().min(0).max(10_000).default(0),
   jitterMs: z.number().min(0).max(5_000).default(0),
+  jitterRange: z
+    .object({
+      minMs: z.number().min(0).max(10_000),
+      maxMs: z.number().min(0).max(10_000)
+    })
+    .nullable()
+    .optional(),
   error5xxRate: z.number().min(0).max(1).default(0),
   malformedJsonRate: z.number().min(0).max(1).default(0),
   upstreamTimeoutMs: z.number().int().min(100).max(30_000).default(5000),
@@ -180,7 +263,11 @@ async function launchRunExecution(params: {
 
   const check = await validateUpstreamTargetUrl(target.baseUrl);
   if (!check.ok) {
-    throw Object.assign(new Error(check.message), { statusCode: 400, code: check.code });
+    throw Object.assign(new Error(SSRF_POLICY_ERROR), {
+      statusCode: 403,
+      code: check.code,
+      target: check.target
+    });
   }
 
   const runId = `run_${crypto.randomUUID().slice(0, 8)}`;
@@ -215,6 +302,36 @@ async function launchRunExecution(params: {
     resilience: params.resilience,
     seed: params.seed
   });
+
+  if (params.mode === 'baseline') {
+    db.appendLedgerEvent('BASELINE_PINNED', {
+      runId,
+      targetId: target.id,
+      baseUrl: target.baseUrl,
+      seed: params.seed,
+      label: params.label
+    });
+  }
+  if (
+    params.chaos.error5xxRate > 0 ||
+    params.chaos.latencyMs > 0 ||
+    (params.chaos.jitterRange && params.chaos.jitterRange.maxMs > 0) ||
+    params.chaos.connectionResetRate > 0 ||
+    params.chaos.malformedJsonRate > 0
+  ) {
+    db.appendLedgerEvent('FAULT_INJECTED', {
+      runId,
+      ruleArmed: true,
+      targetId: target.id,
+      faultPlacement: params.chaos.faultPlacement,
+      error5xxRate: params.chaos.error5xxRate,
+      latencyMs: params.chaos.latencyMs,
+      jitterMs: params.chaos.jitterMs,
+      jitterRange: params.chaos.jitterRange ?? null,
+      connectionResetRate: params.chaos.connectionResetRate,
+      malformedJsonRate: params.chaos.malformedJsonRate
+    });
+  }
 
   const proxyTargetUrl = `${config.publicBaseUrl.replace(/\/+$/, '')}/proxy/${runId}`;
 
@@ -268,17 +385,40 @@ async function launchRunExecution(params: {
         onError: (code, message) => {
           logger.error('Run engine error', { runId, code, message });
         },
+        onAutoAbort: (ev) => {
+          const clearedRules = proxyManager.clearAllFaults();
+          recordAbortMetric('auto_abort');
+          logger.warn('Adaptive ramp AUTO_ABORT triggered', { ...ev, clearedRules });
+          db.appendLedgerEvent('AUTO_ABORT', {
+            runId: ev.runId,
+            breakingPointRps: ev.breakingPointRps,
+            elapsedSec: ev.elapsedSec,
+            reason: ev.reason,
+            observedBurnRate: ev.observedBurnRate,
+            observedP99Ms: ev.observedP99Ms,
+            threshold: ev.threshold,
+            clearedRules
+          });
+          broadcast('run:auto_aborted', { ...ev, clearedRules });
+        },
         onComplete: (summary) => {
           const telemetry = db.getTelemetry(runId);
           const circuitEvents = db.getCircuitEvents(runId);
           const analytics = analyzeRun(telemetry, params.schedule);
           const currentRun = db.getRun(runId) ?? run;
-          const report = generateRunReport(currentRun, analytics, circuitEvents);
+          const diagnoses = diagnoseRun({
+            telemetry,
+            analytics,
+            scheduleConfig: params.schedule,
+            chaosConfig: params.chaos,
+            resilienceConfig: params.resilience
+          });
+          const report = generateRunReport(currentRun, analytics, circuitEvents, diagnoses);
 
           const finalStatus: RunRecord['status'] =
             summary.exitReason === 'error'
               ? 'error'
-              : summary.exitReason === 'stopped'
+              : summary.exitReason === 'stopped' || summary.exitReason === 'auto_aborted'
                 ? 'stopped'
                 : 'completed';
 
@@ -288,12 +428,24 @@ async function launchRunExecution(params: {
             summary.exitReason,
             { ...summary, analytics },
             report.json as unknown as Record<string, unknown>,
-            finalStatus === 'error' ? 'Engine exited with error' : null
+            finalStatus === 'error' ? 'Engine exited with error' : null,
+            diagnoses
           );
+          db.appendLedgerEvent('DRILL_COMPLETED', {
+            runId,
+            mode: currentRun.mode,
+            status: finalStatus,
+            exitReason: summary.exitReason,
+            seed: currentRun.seed,
+            totalSent: analytics.totalSent,
+            errorRate: Number(analytics.overallErrorRate.toFixed(4)),
+            p95MedianMs: analytics.p95Median,
+            diagnoses: diagnoses.map((d) => ({ code: d.code, confidence: d.confidence, severity: d.severity }))
+          });
           proxyManager.unregisterRun(runId);
 
           const updated = db.getRun(runId)!;
-          broadcast('run:completed', { run: updated, analytics });
+          broadcast('run:completed', { run: updated, analytics, diagnoses });
           resolve(updated);
         }
       }
@@ -312,10 +464,47 @@ async function launchRunExecution(params: {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    service: 'chaospulse-api',
+    service: 'brownout-api',
     engineMode: isCppEngineAvailable() ? 'cpp' : 'node-fallback',
     uptimeSec: Math.round(process.uptime()),
     wsClients: wss.clients.size
+  });
+});
+
+// ── Self-Observability (Prometheus Exposition Format) ────────────────────────
+
+app.get('/metrics', (_req: Request, res: Response) => {
+  const body = renderPrometheusMetrics({
+    activeFaultRules: proxyManager.countActiveFaultRules(),
+    ledgerChainLength: db.getLedgerLength()
+  });
+  res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  res.send(body);
+});
+
+// ── Emergency Kill Switch ────────────────────────────────────────────────────
+
+app.post('/api/faults/abort-all', (_req: Request, res: Response) => {
+  const clearedRules = proxyManager.clearAllFaults();
+  const stoppedCount = engineRunner.stopAllRuns();
+  const stoppedDrill = stoppedCount > 0;
+  const timestamp = new Date().toISOString();
+  recordAbortMetric('manual');
+
+  logger.warn('Emergency abort-all executed', { clearedRules, stoppedDrill, stoppedCount });
+  db.appendLedgerEvent('ABORT_ALL', {
+    clearedRules,
+    stoppedDrill,
+    stoppedCount,
+    trigger: 'POST /api/faults/abort-all'
+  }, timestamp);
+  broadcast('faults:aborted_all', { aborted: true, clearedRules, stoppedDrill, timestamp });
+
+  res.json({
+    aborted: true,
+    clearedRules,
+    stoppedDrill,
+    timestamp
   });
 });
 
@@ -476,7 +665,7 @@ app.put('/api/targets/:id', async (req: Request, res: Response) => {
   if (parsed.data.baseUrl) {
     const guard = await validateUpstreamTargetUrl(parsed.data.baseUrl);
     if (!guard.ok) {
-      res.status(400).json({ error: guard.code, message: guard.message });
+      res.status(403).json({ error: SSRF_POLICY_ERROR, target: guard.target });
       return;
     }
   }
@@ -496,7 +685,7 @@ app.post('/api/targets', async (req: Request, res: Response) => {
   }
   const guard = await validateUpstreamTargetUrl(parsed.data.baseUrl);
   if (!guard.ok) {
-    res.status(400).json({ error: guard.code, message: guard.message });
+    res.status(403).json({ error: SSRF_POLICY_ERROR, target: guard.target });
     return;
   }
   const target = db.createTarget({
@@ -534,7 +723,8 @@ app.get('/api/runs/:id', (req: Request, res: Response) => {
   const telemetry = db.getTelemetry(run.id);
   const circuitEvents = db.getCircuitEvents(run.id);
   const analytics = analyzeRun(telemetry, run.scheduleConfig as unknown as EngineScheduleConfig);
-  res.json({ run, telemetry, circuitEvents, analytics });
+  const diagnoses = resolveRunDiagnoses(run, telemetry, analytics);
+  res.json({ run: { ...run, diagnoses }, telemetry, circuitEvents, analytics, diagnoses });
 });
 
 app.post('/api/runs', async (req: Request, res: Response) => {
@@ -556,7 +746,11 @@ app.post('/api/runs', async (req: Request, res: Response) => {
     });
     res.status(201).json({ run });
   } catch (err) {
-    const e = err as Error & { statusCode?: number; code?: string };
+    const e = err as Error & { statusCode?: number; code?: string; target?: string };
+    if (e.statusCode === 403 && e.target !== undefined) {
+      res.status(403).json({ error: SSRF_POLICY_ERROR, target: e.target });
+      return;
+    }
     res.status(e.statusCode ?? 500).json({ error: e.code ?? 'RUN_LAUNCH_FAILED', message: e.message });
   }
 });
@@ -572,6 +766,11 @@ app.patch('/api/runs/:id/chaos', (req: Request, res: Response) => {
     res.status(404).json({ error: 'ACTIVE_RUN_NOT_FOUND' });
     return;
   }
+  db.appendLedgerEvent('FAULT_INJECTED', {
+    runId: req.params.id,
+    livePatch: true,
+    ...parsed.data
+  });
   broadcast('run:chaos_updated', { runId: req.params.id, chaos: updated });
   res.json({ ok: true, runId: req.params.id, chaos: updated });
 });
@@ -582,6 +781,7 @@ app.post('/api/runs/:id/stop', (req: Request, res: Response) => {
     res.status(404).json({ error: 'ACTIVE_RUN_NOT_FOUND' });
     return;
   }
+  db.appendLedgerEvent('DRILL_STOPPED', { runId: req.params.id });
   res.json({ ok: true, runId: req.params.id });
 });
 
@@ -628,7 +828,8 @@ app.get('/api/runs/:id/report', (req: Request, res: Response) => {
   const telemetry = db.getTelemetry(run.id);
   const circuitEvents = db.getCircuitEvents(run.id);
   const analytics = analyzeRun(telemetry, run.scheduleConfig as unknown as EngineScheduleConfig);
-  const report = generateRunReport(run, analytics, circuitEvents);
+  const diagnoses = resolveRunDiagnoses(run, telemetry, analytics);
+  const report = generateRunReport(run, analytics, circuitEvents, diagnoses);
 
   if (req.query.format === 'markdown') {
     res.type('text/markdown').send(report.markdown);
@@ -638,7 +839,7 @@ app.get('/api/runs/:id/report', (req: Request, res: Response) => {
     res.type('text/csv').send(telemetryToCsv(telemetry));
     return;
   }
-  res.json({ report: report.json, markdown: report.markdown, analytics });
+  res.json({ report: report.json, markdown: report.markdown, analytics, diagnoses });
 });
 
 // ── 1-Click A/B Spike Runner ─────────────────────────────────────────────────
@@ -796,6 +997,13 @@ app.post('/api/comparisons/ab', async (req: Request, res: Response) => {
           report: report.json as unknown as Record<string, unknown>,
           reportMarkdown: report.markdown
         });
+        db.appendLedgerEvent('BASELINE_PINNED', {
+          comparisonId,
+          baselineRunId: baselineFinished.id,
+          hardenedRunId: hardenedFinished.id,
+          seed,
+          deltaP95Ms: deltas.deltaP95Ms
+        });
 
         broadcast('comparison:updated', {
           comparisonId,
@@ -815,7 +1023,11 @@ app.post('/api/comparisons/ab', async (req: Request, res: Response) => {
       }
     })();
   } catch (err) {
-    const e = err as Error & { statusCode?: number; code?: string };
+    const e = err as Error & { statusCode?: number; code?: string; target?: string };
+    if (e.statusCode === 403 && e.target !== undefined) {
+      res.status(403).json({ error: SSRF_POLICY_ERROR, target: e.target });
+      return;
+    }
     res.status(e.statusCode ?? 500).json({ error: e.code ?? 'AB_LAUNCH_FAILED', message: e.message });
   }
 });
@@ -861,6 +1073,13 @@ app.post('/api/comparisons/pair', (req: Request, res: Response) => {
     report: report.json as unknown as Record<string, unknown>,
     reportMarkdown: report.markdown
   });
+  db.appendLedgerEvent('BASELINE_PINNED', {
+    comparisonId,
+    baselineRunId: baselineRun.id,
+    hardenedRunId: hardenedRun.id,
+    seed: baselineRun.seed ?? 0,
+    pairedManually: true
+  });
   res.status(201).json({ comparison: saved });
 });
 
@@ -887,7 +1106,119 @@ app.get('/api/comparisons/:id', (req: Request, res: Response) => {
   const hardenedRun = db.getRun(comparison.hardenedRunId);
   const baselineTelemetry = db.getTelemetry(comparison.baselineRunId);
   const hardenedTelemetry = db.getTelemetry(comparison.hardenedRunId);
-  res.json({ comparison, baselineRun, hardenedRun, baselineTelemetry, hardenedTelemetry });
+  const baselineDiagnoses = baselineRun
+    ? resolveRunDiagnoses(
+        baselineRun,
+        baselineTelemetry,
+        analyzeRun(baselineTelemetry, baselineRun.scheduleConfig as unknown as EngineScheduleConfig)
+      )
+    : [];
+  const hardenedDiagnoses = hardenedRun
+    ? resolveRunDiagnoses(
+        hardenedRun,
+        hardenedTelemetry,
+        analyzeRun(hardenedTelemetry, hardenedRun.scheduleConfig as unknown as EngineScheduleConfig)
+      )
+    : [];
+  res.json({
+    comparison,
+    baselineRun,
+    hardenedRun,
+    baselineTelemetry,
+    hardenedTelemetry,
+    baselineDiagnoses,
+    hardenedDiagnoses
+  });
+});
+
+// ── Phase 2: BQL Query & Assertion Engine ────────────────────────────────────
+
+const BqlExecuteSchema = z.object({
+  query: z.string().min(1).max(1000),
+  runId: z.string().min(1).optional()
+});
+
+app.post('/api/bql/execute', (req: Request, res: Response) => {
+  const parsed = BqlExecuteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      mode: 'query',
+      matches: [],
+      offendingTimestamps: [],
+      error: 'VALIDATION_ERROR: query must be a non-empty string'
+    });
+    return;
+  }
+
+  const result = executeBql(parsed.data.query, {
+    targets: db.listTargets(),
+    runs: db.listRuns({ limit: 200 }),
+    getTelemetry: (id) => db.getTelemetry(id),
+    getCircuitEvents: (id) => db.getCircuitEvents(id),
+    analyze: (run, tel) => analyzeRun(tel, run.scheduleConfig as unknown as EngineScheduleConfig),
+    defaultRunId: parsed.data.runId ?? null
+  });
+
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+// ── Phase 2: Hash-Chained Drill Ledger ───────────────────────────────────────
+
+app.get('/api/ledger/verify', (_req: Request, res: Response) => {
+  res.json(db.verifyLedger());
+});
+
+app.get('/api/ledger', (req: Request, res: Response) => {
+  const limit = req.query.limit ? Number(req.query.limit) : 25;
+  const offset = req.query.offset ? Number(req.query.offset) : 0;
+  const eventType = typeof req.query.eventType === 'string' && req.query.eventType.trim() ? req.query.eventType.trim() : undefined;
+  const page = db.listLedgerEntries({ limit, offset, eventType });
+  const verification = db.verifyLedger();
+  res.json({ ...page, verification });
+});
+
+// ── Phase 3: Multi-Worker HDR Histogram Merge ────────────────────────────────
+
+const MergeHistogramsSchema = z.object({
+  runId: z.string().min(1).optional(),
+  workers: z
+    .array(
+      z.object({
+        workerId: z.string().optional(),
+        buckets: z
+          .array(
+            z.object({
+              bucketIndex: z.number().int().nonnegative().optional(),
+              lowerBoundMs: z.number().nonnegative().optional(),
+              upperBoundMs: z.number().nonnegative().optional(),
+              count: z.number().nonnegative()
+            })
+          )
+          .optional(),
+        samplesMs: z.array(z.number().nonnegative()).max(50_000).optional(),
+        totalCount: z.number().nonnegative().optional(),
+        minMs: z.number().nonnegative().optional(),
+        maxMs: z.number().nonnegative().optional(),
+        sumMs: z.number().nonnegative().optional()
+      })
+    )
+    .min(1)
+    .max(64)
+});
+
+app.post('/api/metrics/merge', (req: Request, res: Response) => {
+  const parsed = MergeHistogramsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() });
+    return;
+  }
+  const merged = mergeWorkerHistograms(parsed.data.workers);
+  res.json({ ok: true, runId: parsed.data.runId ?? null, ...merged });
 });
 
 app.get('/api/comparisons/:id/report', (req: Request, res: Response) => {
@@ -923,23 +1254,51 @@ wss.on('connection', (socket) => {
 });
 
 server.listen(config.port, config.host, () => {
-  logger.info('ChaosPulse API started', {
+  logger.info('Brownout API started', {
     host: config.host,
     port: config.port,
     dbPath: config.dbPath,
-    engineMode: isCppEngineAvailable() ? 'cpp' : 'node-fallback'
+    engineMode: isCppEngineAvailable() ? 'cpp' : 'node-fallback',
+    allowedTargets: [...config.allowedTargets]
   });
 });
 
-function shutdown(signal: string): void {
-  logger.info('Shutting down ChaosPulse API', { signal });
-  wss.close();
-  server.close(() => {
-    db.close();
+let isShuttingDown = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
+  recordAbortMetric('shutdown');
+  const clearedRules = proxyManager.clearAllFaults();
+  const stoppedWorkers = engineRunner.stopAllRuns();
+  logger.info('Shutting down Brownout API', { signal, clearedRules, stoppedWorkers });
+
+  const forceExit = setTimeout(() => {
+    logger.warn('Graceful shutdown deadline exceeded; forcing exit');
+    try {
+      db.close();
+    } catch {
+      // ignore already-closed DB
+    }
     process.exit(0);
+  }, 4500);
+  forceExit.unref();
+
+  await engineRunner.waitForAll(2500);
+  wss.close();
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
   });
-  setTimeout(() => process.exit(1), 5000).unref();
+  db.close();
+  clearTimeout(forceExit);
+  logger.info('Brownout shutdown complete');
+  process.exit(0);
 }
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});

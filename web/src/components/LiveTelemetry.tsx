@@ -309,7 +309,7 @@ export const LiveTelemetry: React.FC<Props> = ({
           ) : (
             <div className="chart-box">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartData} syncId="chaospulse">
+                <LineChart data={chartData} syncId="brownout">
                   <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" />
                   <XAxis dataKey="elapsedSec" stroke="#647084" fontSize={10.5} tickFormatter={(v) => `${v}s`} />
                   <YAxis stroke="#647084" fontSize={10.5} tickFormatter={(v) => `${v}ms`} />
@@ -372,7 +372,7 @@ export const LiveTelemetry: React.FC<Props> = ({
             ) : (
               <div className="chart-box-sm">
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={chartData} syncId="chaospulse">
+                  <AreaChart data={chartData} syncId="brownout">
                     <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" />
                     <XAxis dataKey="elapsedSec" stroke="#647084" fontSize={10} tickFormatter={(v) => `${v}s`} />
                     <YAxis stroke="#647084" fontSize={10} />
@@ -403,7 +403,7 @@ export const LiveTelemetry: React.FC<Props> = ({
             ) : (
               <div className="chart-box-sm">
                 <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={chartData} syncId="chaospulse">
+                  <ComposedChart data={chartData} syncId="brownout">
                     <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" />
                     <XAxis dataKey="elapsedSec" stroke="#647084" fontSize={10} tickFormatter={(v) => `${v}s`} />
                     <YAxis yAxisId="left" stroke="#647084" fontSize={10} />

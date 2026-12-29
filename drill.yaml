@@ -1,0 +1,26 @@
+# Brownout CI/CD SLO Gate Drill Specification
+target: http://127.0.0.1:4001/orders
+label: PR Resilience Gate
+mode: hardened
+seed: 20261219
+
+schedule:
+  profile: constant
+  durationSec: 6
+  targetRps: 15
+  concurrency: 15
+
+chaos:
+  faultPlacement: upstream
+  error5xxRate: 0.05
+  latencyMs: 10
+  jitterMs: 5
+  malformedJsonRate: 0.0
+  connectionResetRate: 0.0
+
+resilience:
+  requestTimeoutBudgetMs: 4000
+
+assertions:
+  - ASSERT burn_rate < 1.5
+  - ASSERT p95 < 50ms

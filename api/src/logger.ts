@@ -21,7 +21,7 @@ function writeLog(level: LogLevel, msg: string, fields?: Record<string, unknown>
     msg,
     ...(fields ?? {})
   };
-  const line = JSON.stringify(entry);
+  const line = `[brownout] ${JSON.stringify(entry)}`;
   if (level === 'error' || level === 'warn') {
     process.stderr.write(`${line}\n`);
   } else {
@@ -33,5 +33,8 @@ export const logger = {
   debug: (msg: string, fields?: Record<string, unknown>) => writeLog('debug', msg, fields),
   info: (msg: string, fields?: Record<string, unknown>) => writeLog('info', msg, fields),
   warn: (msg: string, fields?: Record<string, unknown>) => writeLog('warn', msg, fields),
-  error: (msg: string, fields?: Record<string, unknown>) => writeLog('error', msg, fields)
+  error: (msg: string, fields?: Record<string, unknown>) => writeLog('error', msg, fields),
+  security: (msg: string) => {
+    process.stderr.write(`[brownout][security] ${msg}\n`);
+  }
 };

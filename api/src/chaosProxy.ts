@@ -11,10 +11,24 @@ import { createMulberry32 } from './resilience/retryPolicy';
 
 export type FaultPlacement = 'upstream' | 'ingress';
 
+export interface JitterRangeConfig {
+  minMs: number;
+  maxMs: number;
+}
+
+export interface FaultInjectedEvent {
+  runId: string;
+  faultType: 'connection-reset' | 'latency-jitter' | 'http-5xx' | 'malformed-json';
+  placement: FaultPlacement;
+  detail: Record<string, string | number | boolean>;
+  tsMs: number;
+}
+
 export interface ChaosFaultConfig {
   connectionResetRate: number; // 0..1
   latencyMs: number;
   jitterMs: number;
+  jitterRange?: JitterRangeConfig | null;
   error5xxRate: number; // 0..1
   malformedJsonRate: number; // 0..1
   upstreamTimeoutMs: number;
@@ -28,6 +42,7 @@ export const DEFAULT_CHAOS_CONFIG: ChaosFaultConfig = {
   connectionResetRate: 0,
   latencyMs: 0,
   jitterMs: 0,
+  jitterRange: null,
   error5xxRate: 0,
   malformedJsonRate: 0,
   upstreamTimeoutMs: 5000,
@@ -58,6 +73,7 @@ interface ActiveRunProxy {
   runId: string;
   upstreamBaseUrl: URL;
   chaos: ChaosFaultConfig;
+  faultsAborted: boolean;
   spikeWindow: { startSec: number; endSec: number } | null;
   pipeline: ResiliencePipeline;
   rng: () => number;
@@ -122,33 +138,111 @@ function isIpv6Allowed(rawIp: string): { allowed: boolean; metadata: boolean } {
   return { allowed: false, metadata: false };
 }
 
-export async function validateUpstreamTargetUrl(
-  rawUrl: string
-): Promise<{ ok: true; url: URL } | { ok: false; code: string; message: string }> {
+const METADATA_HOSTNAMES = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.internal'
+]);
+
+export const SSRF_POLICY_ERROR = 'Target not allowed by SSRF policy';
+
+export function extractTargetKey(parsed: URL): {
+  hostPort: string;
+  hostname: string;
+  port: string;
+  isStandardPort: boolean;
+  displayTarget: string;
+} {
+  const isIpv6 = parsed.hostname.startsWith('[');
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const hostPort = isIpv6 ? `[${hostname}]:${port}` : `${hostname}:${port}`;
+  const isStandardPort =
+    (parsed.protocol === 'http:' && port === '80') ||
+    (parsed.protocol === 'https:' && port === '443');
+  const displayTarget = parsed.port ? hostPort : isStandardPort ? hostname : hostPort;
+  return { hostPort, hostname, port, isStandardPort, displayTarget };
+}
+
+export function validateTargetAllowlist(
+  rawUrl: string,
+  allowedTargets: Set<string> = config.allowedTargets
+): { ok: true; url: URL; target: string } | { ok: false; statusCode: 403; code: string; error: string; target: string; message: string } {
+  const block = (target: string, code: string, message: string) => {
+    logger.security(`BLOCKED target=${target}`);
+    return {
+      ok: false as const,
+      statusCode: 403 as const,
+      code,
+      error: SSRF_POLICY_ERROR,
+      target,
+      message
+    };
+  };
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return { ok: false, code: 'INVALID_URL', message: 'Target URL is malformed.' };
+    return block(rawUrl, 'INVALID_URL', SSRF_POLICY_ERROR);
   }
 
+  // Unconditionally block non-http/https schemes (file://, ftp://, gopher://, etc.)
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { ok: false, code: 'INVALID_SCHEME', message: 'Only http and https targets are allowed.' };
+    return block(rawUrl, 'INVALID_SCHEME', SSRF_POLICY_ERROR);
   }
 
   if (parsed.username || parsed.password) {
-    return {
-      ok: false,
-      code: 'CREDENTIALS_FORBIDDEN',
-      message: 'Embedded URL credentials (user:pass@) are strictly forbidden.'
-    };
+    return block(`${parsed.protocol}//${parsed.host}`, 'CREDENTIALS_FORBIDDEN', SSRF_POLICY_ERROR);
   }
 
+  const key = extractTargetKey(parsed);
+  if (!key.hostname) {
+    return block(rawUrl, 'INVALID_HOST', SSRF_POLICY_ERROR);
+  }
+
+  // Unconditionally block cloud metadata hosts/IPs and reserved unspecified/link-local ranges.
+  if (METADATA_HOSTNAMES.has(key.hostname)) {
+    return block(key.displayTarget, 'SSRF_BLOCKED_METADATA', SSRF_POLICY_ERROR);
+  }
+  if (net.isIPv4(key.hostname)) {
+    const check = isIpv4PrivateOrLoopback(key.hostname);
+    if (check.metadata) {
+      return block(key.displayTarget, 'SSRF_BLOCKED_METADATA', SSRF_POLICY_ERROR);
+    }
+  } else if (net.isIPv6(key.hostname)) {
+    const check = isIpv6Allowed(key.hostname);
+    if (check.metadata) {
+      return block(key.displayTarget, 'SSRF_BLOCKED_METADATA', SSRF_POLICY_ERROR);
+    }
+  }
+
+  // Strict allowlist check: host:port, or bare hostname for standard 80/443 ports.
+  const allowedMatch =
+    allowedTargets.has(key.hostPort) ||
+    (key.isStandardPort && allowedTargets.has(key.hostname));
+  if (!allowedMatch) {
+    return block(key.displayTarget, 'SSRF_ALLOWLIST_DENIED', SSRF_POLICY_ERROR);
+  }
+
+  return { ok: true, url: parsed, target: key.displayTarget };
+}
+
+export async function validateUpstreamTargetUrl(
+  rawUrl: string,
+  allowedTargets: Set<string> = config.allowedTargets
+): Promise<
+  | { ok: true; url: URL; target: string }
+  | { ok: false; statusCode: 403; code: string; error: string; target: string; message: string }
+> {
+  const allowCheck = validateTargetAllowlist(rawUrl, allowedTargets);
+  if (!allowCheck.ok) {
+    return allowCheck;
+  }
+
+  const parsed = allowCheck.url;
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!host) {
-    return { ok: false, code: 'INVALID_HOST', message: 'Target hostname is missing.' };
-  }
-
   const ipFamily = net.isIP(host);
   let resolvedIps: string[] = [];
 
@@ -160,35 +254,48 @@ export async function validateUpstreamTargetUrl(
       resolvedIps = results.map((r) => r.address);
     } catch {
       if (config.allowedServiceNames.has(host)) {
-        return { ok: true, url: parsed };
+        return { ok: true, url: parsed, target: allowCheck.target };
       }
+      logger.security(`BLOCKED target=${allowCheck.target}`);
       return {
         ok: false,
+        statusCode: 403,
         code: 'DNS_RESOLUTION_FAILED',
-        message: `Could not resolve hostname '${host}'.`
+        error: SSRF_POLICY_ERROR,
+        target: allowCheck.target,
+        message: SSRF_POLICY_ERROR
       };
     }
   }
 
+  // Second-layer anti-DNS-rebinding check against resolved IPs.
   for (const ip of resolvedIps) {
     const check = net.isIPv4(ip) ? isIpv4PrivateOrLoopback(ip) : isIpv6Allowed(ip);
     if (check.metadata) {
+      logger.security(`BLOCKED target=${allowCheck.target}`);
       return {
         ok: false,
+        statusCode: 403,
         code: 'SSRF_BLOCKED_METADATA',
-        message: `Target IP ${ip} is in a blocked metadata/reserved range.`
+        error: SSRF_POLICY_ERROR,
+        target: allowCheck.target,
+        message: SSRF_POLICY_ERROR
       };
     }
     if (!config.allowPublicTargets && !check.allowed) {
+      logger.security(`BLOCKED target=${allowCheck.target}`);
       return {
         ok: false,
+        statusCode: 403,
         code: 'SSRF_BLOCKED_PUBLIC_IP',
-        message: `Target host '${host}' resolved to disallowed IP ${ip}. Set CHAOSPULSE_ALLOW_PUBLIC=true to override.`
+        error: SSRF_POLICY_ERROR,
+        target: allowCheck.target,
+        message: SSRF_POLICY_ERROR
       };
     }
   }
 
-  return { ok: true, url: parsed };
+  return { ok: true, url: parsed, target: allowCheck.target };
 }
 
 /** Box-Muller transform for zero-mean, unit-variance Gaussian noise. */
@@ -224,6 +331,31 @@ const HOP_BY_HOP_HEADERS = new Set([
   'content-encoding'
 ]);
 
+function pickMalformedPayload(rng: () => number): Buffer {
+  const variants = [
+    '{"status":"ok","items":[{"id":"corrupt_',
+    '{"orders":[{"id":"ord_91","total":42.5,"sta',
+    '{"status":"ok","data":[1,2,3,',
+    '{"ok":true,,"broken":}'
+  ];
+  const idx = Math.min(variants.length - 1, Math.floor(rng() * variants.length));
+  return Buffer.from(variants[idx], 'utf8');
+}
+
+function sampleChaosDelayMs(chaos: ChaosFaultConfig, rng: () => number): { delayMs: number; mode: 'range' | 'gaussian' | 'none' } {
+  if (chaos.jitterRange && (chaos.jitterRange.maxMs > 0 || chaos.jitterRange.minMs > 0)) {
+    const lo = Math.max(0, Math.min(chaos.jitterRange.minMs, chaos.jitterRange.maxMs));
+    const hi = Math.max(lo, chaos.jitterRange.maxMs);
+    const sampled = Math.round(lo + rng() * (hi - lo));
+    return { delayMs: sampled, mode: 'range' };
+  }
+  if (chaos.latencyMs > 0 || chaos.jitterMs > 0) {
+    const noise = chaos.jitterMs > 0 ? gaussianSample(rng) * chaos.jitterMs : 0;
+    return { delayMs: Math.max(0, Math.round(chaos.latencyMs + noise)), mode: 'gaussian' };
+  }
+  return { delayMs: 0, mode: 'none' };
+}
+
 function normalizeChaosConfig(raw?: Partial<ChaosFaultConfig>): ChaosFaultConfig {
   const clamp01 = (v: unknown, fb: number) => {
     const n = Number(v);
@@ -233,10 +365,19 @@ function normalizeChaosConfig(raw?: Partial<ChaosFaultConfig>): ChaosFaultConfig
     const n = Number(v);
     return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fb;
   };
+  let jitterRange: JitterRangeConfig | null = null;
+  if (raw?.jitterRange && (typeof raw.jitterRange.minMs === 'number' || typeof raw.jitterRange.maxMs === 'number')) {
+    const minMs = clampNum(raw.jitterRange.minMs, 0, 0, 10_000);
+    const maxMs = clampNum(raw.jitterRange.maxMs, minMs, minMs, 10_000);
+    if (minMs > 0 || maxMs > 0) {
+      jitterRange = { minMs, maxMs };
+    }
+  }
   return {
     connectionResetRate: clamp01(raw?.connectionResetRate, DEFAULT_CHAOS_CONFIG.connectionResetRate),
     latencyMs: clampNum(raw?.latencyMs, DEFAULT_CHAOS_CONFIG.latencyMs, 0, 10_000),
     jitterMs: clampNum(raw?.jitterMs, DEFAULT_CHAOS_CONFIG.jitterMs, 0, 5_000),
+    jitterRange,
     error5xxRate: clamp01(raw?.error5xxRate, DEFAULT_CHAOS_CONFIG.error5xxRate),
     malformedJsonRate: clamp01(raw?.malformedJsonRate, DEFAULT_CHAOS_CONFIG.malformedJsonRate),
     upstreamTimeoutMs: clampNum(raw?.upstreamTimeoutMs, DEFAULT_CHAOS_CONFIG.upstreamTimeoutMs, 100, 30_000),
@@ -250,10 +391,15 @@ function normalizeChaosConfig(raw?: Partial<ChaosFaultConfig>): ChaosFaultConfig
 export class ChaosProxyManager {
   private readonly runs = new Map<string, ActiveRunProxy>();
   private readonly onCircuitEvent: (ev: CircuitEventInput) => void;
+  private readonly onFaultInjected?: (ev: FaultInjectedEvent) => void;
   public readonly router: Router;
 
-  constructor(onCircuitEvent: (ev: CircuitEventInput) => void) {
+  constructor(
+    onCircuitEvent: (ev: CircuitEventInput) => void,
+    onFaultInjected?: (ev: FaultInjectedEvent) => void
+  ) {
     this.onCircuitEvent = onCircuitEvent;
+    this.onFaultInjected = onFaultInjected;
     this.router = Router();
     this.mountRoutes();
   }
@@ -308,6 +454,7 @@ export class ChaosProxyManager {
       runId: params.runId,
       upstreamBaseUrl: new URL(params.upstreamBaseUrl),
       chaos,
+      faultsAborted: false,
       spikeWindow: params.spikeWindow ?? null,
       pipeline,
       rng,
@@ -345,6 +492,21 @@ export class ChaosProxyManager {
     return this.runs.has(runId);
   }
 
+  countActiveFaultRules(): number {
+    let active = 0;
+    for (const entry of this.runs.values()) {
+      if (entry.faultsAborted) continue;
+      const c = entry.chaos;
+      if (c.error5xxRate > 0) active += 1;
+      if (c.latencyMs > 0) active += 1;
+      if (c.jitterMs > 0) active += 1;
+      if (c.jitterRange && (c.jitterRange.minMs > 0 || c.jitterRange.maxMs > 0)) active += 1;
+      if (c.connectionResetRate > 0) active += 1;
+      if (c.malformedJsonRate > 0) active += 1;
+    }
+    return active;
+  }
+
   updateRunChaos(runId: string, patch: Partial<ChaosFaultConfig>): ChaosFaultConfig | null {
     const entry = this.runs.get(runId);
     if (!entry) return null;
@@ -353,7 +515,39 @@ export class ChaosProxyManager {
       ...patch,
       seed: entry.chaos.seed
     });
+    entry.faultsAborted = false;
     return { ...entry.chaos };
+  }
+
+  /**
+   * Emergency kill switch: atomically zeroes out every active fault-injection rule
+   * across all registered run proxies. Safe and idempotent.
+   */
+  clearAllFaults(): number {
+    let clearedRules = 0;
+    for (const entry of this.runs.values()) {
+      const c = entry.chaos;
+      if (c.error5xxRate > 0) clearedRules += 1;
+      if (c.latencyMs > 0) clearedRules += 1;
+      if (c.jitterMs > 0) clearedRules += 1;
+      if (c.jitterRange && (c.jitterRange.minMs > 0 || c.jitterRange.maxMs > 0)) clearedRules += 1;
+      if (c.connectionResetRate > 0) clearedRules += 1;
+      if (c.malformedJsonRate > 0) clearedRules += 1;
+      if (c.spikeOnlyFaults) clearedRules += 1;
+
+      entry.faultsAborted = true;
+      entry.chaos = {
+        ...entry.chaos,
+        error5xxRate: 0,
+        latencyMs: 0,
+        jitterMs: 0,
+        jitterRange: null,
+        connectionResetRate: 0,
+        malformedJsonRate: 0,
+        spikeOnlyFaults: false
+      };
+    }
+    return clearedRules;
   }
 
   getRunChaos(runId: string): ChaosFaultConfig | null {
@@ -362,6 +556,9 @@ export class ChaosProxyManager {
   }
 
   private areFaultsActive(entry: ActiveRunProxy): boolean {
+    if (entry.faultsAborted) {
+      return false;
+    }
     if (!entry.chaos.spikeOnlyFaults || !entry.spikeWindow) {
       return true;
     }
@@ -484,6 +681,13 @@ export class ChaosProxyManager {
       return;
     }
 
+    // Strict SSRF allowlist enforcement before forwarding or applying any fault rule.
+    const ssrfCheck = validateTargetAllowlist(entry.upstreamBaseUrl.toString());
+    if (!ssrfCheck.ok) {
+      res.status(403).json({ error: ssrfCheck.error, target: ssrfCheck.target });
+      return;
+    }
+
     entry.proxyRequests += 1;
     const faultsActive = this.areFaultsActive(entry);
     const isIngressMode = entry.chaos.faultPlacement === 'ingress';
@@ -495,23 +699,42 @@ export class ChaosProxyManager {
       if (entry.chaos.connectionResetRate > 0 && entry.rng() < entry.chaos.connectionResetRate) {
         entry.injectedFaults += 1;
         entry.connResets += 1;
+        this.onFaultInjected?.({
+          runId,
+          faultType: 'connection-reset',
+          placement: 'ingress',
+          detail: { action: 'socket.destroy' },
+          tsMs: Date.now()
+        });
         req.socket.destroy();
         return;
       }
 
-      if (entry.chaos.latencyMs > 0 || entry.chaos.jitterMs > 0) {
-        const noise = entry.chaos.jitterMs > 0 ? gaussianSample(entry.rng) * entry.chaos.jitterMs : 0;
-        const delayMs = Math.max(0, Math.round(entry.chaos.latencyMs + noise));
-        if (delayMs > 0) {
-          await sleep(delayMs);
-          if (res.destroyed || req.destroyed) return;
-        }
+      const sampledDelay = sampleChaosDelayMs(entry.chaos, entry.rng);
+      if (sampledDelay.delayMs > 0) {
+        entry.injectedFaults += 1;
+        this.onFaultInjected?.({
+          runId,
+          faultType: 'latency-jitter',
+          placement: 'ingress',
+          detail: { delayMs: sampledDelay.delayMs, mode: sampledDelay.mode },
+          tsMs: Date.now()
+        });
+        await sleep(sampledDelay.delayMs);
+        if (res.destroyed || req.destroyed) return;
       }
 
       if (entry.chaos.error5xxRate > 0 && entry.rng() < entry.chaos.error5xxRate) {
         const status = pickWeighted5xx(entry.rng);
         entry.injectedFaults += 1;
         entry.injected5xx += 1;
+        this.onFaultInjected?.({
+          runId,
+          faultType: 'http-5xx',
+          placement: 'ingress',
+          detail: { status },
+          tsMs: Date.now()
+        });
         const body = Buffer.from(
           JSON.stringify({
             error: 'CHAOS_INJECTED_5XX',
@@ -526,6 +749,7 @@ export class ChaosProxyManager {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': String(body.length),
           'X-ChaosPulse-Fault': `http-${status}`,
+          'X-Brownout-Fault': `http-${status}`,
           'X-ChaosPulse-Run-Id': runId
         };
         if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
@@ -539,12 +763,20 @@ export class ChaosProxyManager {
       if (entry.chaos.malformedJsonRate > 0 && entry.rng() < entry.chaos.malformedJsonRate) {
         entry.injectedFaults += 1;
         entry.injectedMalformed += 1;
-        const corrupt = Buffer.from('{"status":"ok","items":[{"id":"corrupt_');
+        const corrupt = pickMalformedPayload(entry.rng);
+        this.onFaultInjected?.({
+          runId,
+          faultType: 'malformed-json',
+          placement: 'ingress',
+          detail: { bytes: corrupt.length },
+          tsMs: Date.now()
+        });
         entry.upstreamBytesOut += corrupt.length;
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': String(corrupt.length),
           'X-ChaosPulse-Fault': 'malformed-json',
+          'X-Brownout-Fault': 'malformed-json',
           'X-ChaosPulse-Run-Id': runId
         });
         res.end(corrupt);
@@ -589,20 +821,32 @@ export class ChaosProxyManager {
           // Upstream-mode fault injection executes behind cache/breaker/retry so resilience heals it.
           const liveFaultsActive = !isIngressMode && this.areFaultsActive(entry);
           if (liveFaultsActive) {
-            if (entry.chaos.latencyMs > 0 || entry.chaos.jitterMs > 0) {
-              const noise = entry.chaos.jitterMs > 0 ? gaussianSample(entry.rng) * entry.chaos.jitterMs : 0;
-              const delayMs = Math.max(0, Math.round(entry.chaos.latencyMs + noise));
-              if (delayMs > 0) {
-                await sleep(delayMs);
-                if (pipelineSignal.aborted) {
-                  throw Object.assign(new Error('Upstream timeout during chaos delay'), { name: 'AbortError' });
-                }
+            const sampledDelay = sampleChaosDelayMs(entry.chaos, entry.rng);
+            if (sampledDelay.delayMs > 0) {
+              entry.injectedFaults += 1;
+              this.onFaultInjected?.({
+                runId,
+                faultType: 'latency-jitter',
+                placement: 'upstream',
+                detail: { delayMs: sampledDelay.delayMs, mode: sampledDelay.mode },
+                tsMs: Date.now()
+              });
+              await sleep(sampledDelay.delayMs);
+              if (pipelineSignal.aborted) {
+                throw Object.assign(new Error('Upstream timeout during chaos delay'), { name: 'AbortError' });
               }
             }
 
             if (entry.chaos.connectionResetRate > 0 && entry.rng() < entry.chaos.connectionResetRate) {
               entry.injectedFaults += 1;
               entry.connResets += 1;
+              this.onFaultInjected?.({
+                runId,
+                faultType: 'connection-reset',
+                placement: 'upstream',
+                detail: { code: 'ECONNRESET' },
+                tsMs: Date.now()
+              });
               throw Object.assign(new Error('Chaos-injected ECONNRESET from upstream'), { code: 'ECONNRESET' });
             }
 
@@ -610,6 +854,13 @@ export class ChaosProxyManager {
               const status = pickWeighted5xx(entry.rng);
               entry.injectedFaults += 1;
               entry.injected5xx += 1;
+              this.onFaultInjected?.({
+                runId,
+                faultType: 'http-5xx',
+                placement: 'upstream',
+                detail: { status },
+                tsMs: Date.now()
+              });
               const body = Buffer.from(
                 JSON.stringify({
                   error: 'CHAOS_INJECTED_5XX',
@@ -621,7 +872,8 @@ export class ChaosProxyManager {
               );
               const headers: Record<string, string> = {
                 'content-type': 'application/json; charset=utf-8',
-                'x-chaospulse-fault': `http-${status}`
+                'x-chaospulse-fault': `http-${status}`,
+                'x-brownout-fault': `http-${status}`
               };
               if (status === 503 && (entry.chaos.retryAfterSec ?? 0) > 0) {
                 headers['retry-after'] = String(entry.chaos.retryAfterSec);
@@ -632,13 +884,22 @@ export class ChaosProxyManager {
             if (entry.chaos.malformedJsonRate > 0 && entry.rng() < entry.chaos.malformedJsonRate) {
               entry.injectedFaults += 1;
               entry.injectedMalformed += 1;
+              const corrupt = pickMalformedPayload(entry.rng);
+              this.onFaultInjected?.({
+                runId,
+                faultType: 'malformed-json',
+                placement: 'upstream',
+                detail: { bytes: corrupt.length },
+                tsMs: Date.now()
+              });
               return {
                 statusCode: 200,
                 headers: {
                   'content-type': 'application/json; charset=utf-8',
-                  'x-chaospulse-fault': 'malformed-json'
+                  'x-chaospulse-fault': 'malformed-json',
+                  'x-brownout-fault': 'malformed-json'
                 },
-                body: Buffer.from('{"status":"ok","items":[{"id":"corrupt_')
+                body: corrupt
               };
             }
           }

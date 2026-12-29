@@ -5,9 +5,32 @@ import https from 'node:https';
 import readline from 'node:readline';
 import { config } from './config';
 import { logger } from './logger';
+import { HdrHistogramAccumulator, MergedHdrHistogramResult } from './metrics/hdrMerge';
 import { createMulberry32 } from './resilience/retryPolicy';
 
 export type LoadProfile = 'constant' | 'ramp' | 'spike' | 'step';
+
+export interface AdaptiveRampConfig {
+  enabled: boolean;
+  startRps: number;
+  stepRps: number;
+  stepSeconds: number;
+  maxRps: number;
+  maxBurnRate?: number;
+  maxP99Ms?: number;
+  availabilityTargetPct?: number;
+}
+
+export interface AutoAbortEvent {
+  runId: string;
+  breakingPointRps: number;
+  elapsedSec: number;
+  reason: 'burn_rate' | 'p99';
+  observedBurnRate: number;
+  observedP99Ms: number;
+  threshold: number;
+  tsMs: number;
+}
 
 export interface StepStage {
   atSec: number;
@@ -25,6 +48,11 @@ export interface EngineScheduleConfig {
   spikeStartSec?: number;
   spikeDurationSec?: number;
   steps?: StepStage[];
+  adaptiveRamp?: AdaptiveRampConfig;
+  slo?: {
+    availabilityTargetPct?: number;
+    p95TargetMs?: number;
+  };
   concurrency: number;
   timeoutMs?: number;
   connectTimeoutMs?: number;
@@ -62,7 +90,7 @@ export interface EngineTick {
 export interface EngineSummary {
   type: 'summary';
   runId: string;
-  exitReason: 'completed' | 'stopped' | 'error';
+  exitReason: 'completed' | 'stopped' | 'auto_aborted' | 'error';
   totalSent: number;
   totalOk: number;
   totalErr5xx: number;
@@ -77,10 +105,16 @@ export interface EngineSummary {
   maxObservedMs: number;
   durationSec: number;
   achievedRps: number;
+  autoAborted?: boolean;
+  breakingPointRps?: number | null;
+  autoAbortReason?: string | null;
+  workerCount?: number;
+  mergedHistogram?: MergedHdrHistogramResult;
 }
 
 export interface EngineRunHandlers {
   onTick: (tick: EngineTick) => void;
+  onAutoAbort?: (ev: AutoAbortEvent) => void;
   onError?: (code: string, message: string) => void;
   onComplete: (summary: EngineSummary) => void;
 }
@@ -144,12 +178,21 @@ class BoundedLatencyHistogram {
   }
 }
 
+export function adaptiveRampRpsAt(cfg: AdaptiveRampConfig, tSec: number): number {
+  const stepSec = Math.max(0.5, cfg.stepSeconds);
+  const steps = Math.max(0, Math.floor(Math.max(0, tSec) / stepSec));
+  return Math.min(cfg.maxRps, Math.max(1, cfg.startRps + steps * cfg.stepRps));
+}
+
 function rpsAt(cfg: EngineScheduleConfig, tSec: number): number {
   const t = Math.max(0, Math.min(cfg.durationSec, tSec));
   switch (cfg.profile) {
     case 'constant':
       return cfg.targetRps;
     case 'ramp': {
+      if (cfg.adaptiveRamp?.enabled) {
+        return adaptiveRampRpsAt(cfg.adaptiveRamp, t);
+      }
       const start = cfg.startRps ?? cfg.targetRps;
       const end = cfg.endRps ?? cfg.targetRps;
       return start + (end - start) * (t / Math.max(0.1, cfg.durationSec));
@@ -233,11 +276,34 @@ export class EngineRunner {
     return handle;
   }
 
+  listActiveRunIds(): string[] {
+    return [...this.active.keys()];
+  }
+
   stopRun(runId: string): boolean {
     const handle = this.active.get(runId);
     if (!handle) return false;
     handle.stop();
     return true;
+  }
+
+  /** Stops every active drill / spawned worker process cleanly. Returns count signaled. */
+  stopAllRuns(): number {
+    let stopped = 0;
+    for (const handle of this.active.values()) {
+      handle.stop();
+      stopped += 1;
+    }
+    return stopped;
+  }
+
+  async waitForAll(timeoutMs = 3000): Promise<void> {
+    if (this.active.size === 0) return;
+    const pending = [...this.active.values()].map((h) => h.done.catch(() => undefined));
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
   }
 
   private failMissingEngine(runId: string, handlers: EngineRunHandlers): EngineLaunchHandle {
@@ -366,8 +432,15 @@ export class EngineRunner {
     return {
       engineMode: 'cpp',
       stop: () => {
-        if (!child.killed) {
+        if (!child.killed && child.exitCode === null) {
           child.kill('SIGTERM');
+          const killTimer = setTimeout(() => {
+            if (!child.killed && child.exitCode === null) {
+              child.kill('SIGKILL');
+            }
+          }, 2500);
+          killTimer.unref();
+          child.once('close', () => clearTimeout(killTimer));
         }
       },
       done
@@ -389,13 +462,17 @@ export class EngineRunner {
     });
 
     let stopped = false;
+    let autoAbortInfo: AutoAbortEvent | null = null;
+    const adaptive = params.schedule.profile === 'ramp' && params.schedule.adaptiveRamp?.enabled
+      ? params.schedule.adaptiveRamp
+      : null;
     const urlObj = new URL(params.targetUrl);
     const isHttps = urlObj.protocol === 'https:';
     const agent = isHttps
       ? new https.Agent({ keepAlive: true, maxSockets: params.schedule.concurrency })
       : new http.Agent({ keepAlive: true, maxSockets: params.schedule.concurrency });
 
-    const offsets = buildScheduleOffsets(params.schedule);
+    const offsets = adaptive ? [] : buildScheduleOffsets(params.schedule);
     const reqTimeoutMs = params.schedule.timeoutMs ?? 8000;
     const expectJson = params.schedule.expectJson ?? true;
     const method = (params.method || 'GET').toUpperCase();
@@ -405,6 +482,7 @@ export class EngineRunner {
     let seq = 0;
     const startMs = Date.now();
     const overallLat = new BoundedLatencyHistogram();
+    const overallHdr = new HdrHistogramAccumulator();
 
     const winLat = new BoundedLatencyHistogram();
     const winLag = new BoundedLatencyHistogram();
@@ -468,6 +546,34 @@ export class EngineRunner {
       win.connResets = 0;
       win.badJson = 0;
       params.handlers.onTick(tick);
+
+      // Adaptive RPS ramp live burn-rate & p99 auto-abort circuit breaker
+      if (adaptive && !autoAbortInfo && tick.sent > 0) {
+        const errs = tick.err5xx + tick.timeouts + tick.connResets + tick.badJson + tick.err429;
+        const errRate = errs / Math.max(1, tick.sent);
+        const availTarget = adaptive.availabilityTargetPct ?? params.schedule.slo?.availabilityTargetPct ?? 99.0;
+        const errBudget = Math.max(0.0001, (100 - availTarget) / 100);
+        const burnRate = errRate / errBudget;
+        const maxBurn = adaptive.maxBurnRate ?? 14.4;
+        const maxP99 = adaptive.maxP99Ms ?? 250;
+
+        if (burnRate > maxBurn || tick.p99 > maxP99) {
+          const reason: AutoAbortEvent['reason'] = burnRate > maxBurn ? 'burn_rate' : 'p99';
+          const threshold = reason === 'burn_rate' ? maxBurn : maxP99;
+          autoAbortInfo = {
+            runId: params.runId,
+            breakingPointRps: tick.scheduledRps,
+            elapsedSec: tick.elapsedSec,
+            reason,
+            observedBurnRate: Number(burnRate.toFixed(2)),
+            observedP99Ms: tick.p99,
+            threshold,
+            tsMs: Date.now()
+          };
+          stopped = true;
+          params.handlers.onAutoAbort?.(autoAbortInfo);
+        }
+      }
     };
 
     const executeOne = (scheduledMs: number): Promise<void> => {
@@ -486,7 +592,9 @@ export class EngineRunner {
           if (kind === 'ok' || kind === 'err5xx' || kind === 'timeouts' || kind === 'connResets' || kind === 'badJson') {
             total[kind] += 1;
           }
-          winLat.record(Date.now() - actualStart);
+          const latMs = Date.now() - actualStart;
+          winLat.record(latMs);
+          overallHdr.recordMs(latMs);
           inFlight -= 1;
           resolve();
         };
@@ -499,7 +607,8 @@ export class EngineRunner {
             agent,
             timeout: reqTimeoutMs,
             headers: {
-              'User-Agent': 'ChaosPulse-Engine/1.0-node-fallback',
+              'User-Agent': 'Brownout-Engine/1.0-node-fallback',
+              'X-Brownout-Run-Id': params.runId,
               'X-ChaosPulse-Run-Id': params.runId,
               ...(params.headers ?? {}),
               ...(reqBody ? { 'Content-Length': String(reqBody.length) } : {})
@@ -569,11 +678,14 @@ export class EngineRunner {
       const activeRequests = new Set<Promise<void>>();
       let nextIdx = 0;
       let nextTickMs = startMs + 1000;
+      let adaptiveAcc = 0.5;
+      let lastLoopMs = startMs;
 
       const dispatchTimer = setInterval(() => {
         const now = Date.now();
+        const elapsedSec = (now - startMs) / 1000;
         if (now >= nextTickMs) {
-          flushTick((now - startMs) / 1000);
+          flushTick(elapsedSec);
           nextTickMs += 1000;
         }
 
@@ -583,23 +695,45 @@ export class EngineRunner {
           return;
         }
 
-        while (nextIdx < offsets.length) {
-          const scheduledMs = startMs + offsets[nextIdx] * 1000;
-          if (scheduledMs > now) break;
-          nextIdx += 1;
-          if (inFlight >= params.schedule.concurrency) {
-            win.droppedSaturation += 1;
-            total.droppedSaturation += 1;
-          } else {
-            const p = executeOne(scheduledMs);
-            activeRequests.add(p);
-            void p.finally(() => activeRequests.delete(p));
+        if (adaptive) {
+          const dtSec = Math.max(0.001, Math.min(0.25, (now - lastLoopMs) / 1000));
+          lastLoopMs = now;
+          const currentRps = adaptiveRampRpsAt(adaptive, elapsedSec);
+          adaptiveAcc += currentRps * dtSec;
+          while (adaptiveAcc >= 1) {
+            adaptiveAcc -= 1;
+            if (inFlight >= params.schedule.concurrency) {
+              win.droppedSaturation += 1;
+              total.droppedSaturation += 1;
+            } else {
+              const p = executeOne(now);
+              activeRequests.add(p);
+              void p.finally(() => activeRequests.delete(p));
+            }
           }
-        }
+          if (elapsedSec >= params.schedule.durationSec) {
+            clearInterval(dispatchTimer);
+            void finalize();
+          }
+        } else {
+          while (nextIdx < offsets.length) {
+            const scheduledMs = startMs + offsets[nextIdx] * 1000;
+            if (scheduledMs > now) break;
+            nextIdx += 1;
+            if (inFlight >= params.schedule.concurrency) {
+              win.droppedSaturation += 1;
+              total.droppedSaturation += 1;
+            } else {
+              const p = executeOne(scheduledMs);
+              activeRequests.add(p);
+              void p.finally(() => activeRequests.delete(p));
+            }
+          }
 
-        if (nextIdx >= offsets.length && now - startMs >= params.schedule.durationSec * 1000) {
-          clearInterval(dispatchTimer);
-          void finalize();
+          if (nextIdx >= offsets.length && now - startMs >= params.schedule.durationSec * 1000) {
+            clearInterval(dispatchTimer);
+            void finalize();
+          }
         }
       }, 15);
 
@@ -616,10 +750,11 @@ export class EngineRunner {
           flushTick(elapsedSec);
         }
 
+        const mergedHistogram = overallHdr.exportMerged(1);
         const summary: EngineSummary = {
           type: 'summary',
           runId: params.runId,
-          exitReason: stopped ? 'stopped' : 'completed',
+          exitReason: autoAbortInfo ? 'auto_aborted' : stopped ? 'stopped' : 'completed',
           totalSent: total.sent,
           totalOk: total.ok,
           totalErr5xx: total.err5xx,
@@ -633,7 +768,14 @@ export class EngineRunner {
           overallP999: overallLat.percentile(0.999),
           maxObservedMs: overallLat.max(),
           durationSec: Number(elapsedSec.toFixed(3)),
-          achievedRps: Number((total.sent / elapsedSec).toFixed(2))
+          achievedRps: Number((total.sent / elapsedSec).toFixed(2)),
+          autoAborted: Boolean(autoAbortInfo),
+          breakingPointRps: autoAbortInfo ? autoAbortInfo.breakingPointRps : null,
+          autoAbortReason: autoAbortInfo
+            ? `${autoAbortInfo.reason} (${autoAbortInfo.reason === 'burn_rate' ? `${autoAbortInfo.observedBurnRate}x` : `${autoAbortInfo.observedP99Ms}ms`} > ${autoAbortInfo.threshold})`
+            : null,
+          workerCount: mergedHistogram.workerCount,
+          mergedHistogram
         };
         params.handlers.onComplete(summary);
         resolve(summary);

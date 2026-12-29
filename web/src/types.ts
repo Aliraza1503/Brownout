@@ -42,6 +42,17 @@ export interface SloResult {
   passed: boolean;
 }
 
+export interface AdaptiveRampConfig {
+  enabled: boolean;
+  startRps: number;
+  stepRps: number;
+  stepSeconds: number;
+  maxRps: number;
+  maxBurnRate?: number;
+  maxP99Ms?: number;
+  availabilityTargetPct?: number;
+}
+
 export interface ScheduleConfig {
   profile: LoadProfile;
   durationSec: number;
@@ -53,6 +64,7 @@ export interface ScheduleConfig {
   spikeStartSec?: number;
   spikeDurationSec?: number;
   steps?: StepStage[];
+  adaptiveRamp?: AdaptiveRampConfig;
   concurrency: number;
   timeoutMs: number;
   connectTimeoutMs: number;
@@ -66,6 +78,7 @@ export interface ChaosConfig {
   connectionResetRate: number;
   latencyMs: number;
   jitterMs: number;
+  jitterRange?: { minMs: number; maxMs: number } | null;
   error5xxRate: number;
   malformedJsonRate: number;
   upstreamTimeoutMs: number;
@@ -285,4 +298,54 @@ export interface HealthResponse {
   engineMode: 'cpp' | 'node-fallback';
   uptimeSec: number;
   wsClients: number;
+}
+
+export type FailureModeCode = 'RETRY_STORM' | 'TIMEOUT_CASCADE' | 'SLO_BURN_BREACH';
+
+export interface DiagnosticFinding {
+  code: FailureModeCode;
+  severity: 'WARN' | 'CRITICAL';
+  confidence: number;
+  title: string;
+  summary: string;
+  evidence: Record<string, string | number | boolean>;
+  remediation: string;
+  detectedAtSecs: number[];
+}
+
+export interface BqlExecuteResponse {
+  ok: boolean;
+  mode: 'query' | 'assert';
+  passed?: boolean;
+  ast?: Record<string, unknown>;
+  summary?: string;
+  matches: Array<Record<string, unknown>>;
+  offendingTimestamps: string[];
+  error?: string;
+}
+
+export interface LedgerEntryRecord {
+  id: number;
+  ts: string;
+  eventType: string;
+  payloadJson: string;
+  payload: Record<string, unknown>;
+  prevHash: string;
+  currHash: string;
+}
+
+export interface LedgerVerificationResult {
+  valid: boolean;
+  chainLength: number;
+  headHash: string;
+  brokenAtId?: number;
+  reason?: string;
+}
+
+export interface LedgerPageResponse {
+  entries: LedgerEntryRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  verification: LedgerVerificationResult;
 }

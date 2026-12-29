@@ -1,15 +1,19 @@
 {
-  "name": "chaospulse-api",
+  "name": "@brownout/api",
   "version": "1.0.0",
   "private": true,
-  "description": "ChaosPulse control plane, fault-injection proxy, resilience middleware suite, and analytics API",
+  "description": "Brownout control plane, fault-injection proxy, SSRF guardrail, resilience middleware suite, and analytics API",
   "main": "dist/src/index.js",
+  "bin": {
+    "brownout": "./dist/src/cli.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/src/index.js",
-    "test": "npm run build && node --test dist/tests/circuitBreaker.test.js dist/tests/retryPolicy.test.js dist/tests/cacheLayer.test.js dist/tests/analytics.test.js"
+    "brownout": "node dist/src/cli.js",
+    "test": "npm run build && node --test dist/tests/circuitBreaker.test.js dist/tests/retryPolicy.test.js dist/tests/cacheLayer.test.js dist/tests/analytics.test.js dist/tests/safety.test.js dist/tests/phase2.test.js dist/tests/phase3.test.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.7.0",
